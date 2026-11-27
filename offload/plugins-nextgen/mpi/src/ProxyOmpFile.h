@@ -414,6 +414,7 @@ struct ProxyOmpFile {
   bool preadFully(int Fd, int64_t Offset, void *Buffer, uint64_t Size,
                   uint64_t *BytesReadOut, uint64_t *ElapsedUsOut,
                   int &ErrnoOut);
+  void dropPageCache(int Fd, int64_t Offset, uint64_t Size, bool AfterWrite);
   void recordStageWriteFsync(std::chrono::steady_clock::time_point Start);
   void recordSourcePwrite(uint64_t RequestedBytes, uint64_t BytesWritten,
                           uint64_t ElapsedUs);
@@ -576,6 +577,15 @@ private:
   BoolEnvar OmpFileOpenCacheEnable;
   BoolEnvar OmpFileOpenCacheKeepOpen;
   BoolEnvar OmpFileOptStats;
+  // LIBOMPFILE_OPT_COLD_CACHE (default off): an emulation of a working set
+  // larger than the node's page cache. Before each read the range's clean
+  // pages are dropped (POSIX_FADV_DONTNEED), and after each write its
+  // writeback is started and the range dropped, so a later read goes to the
+  // device. Dirty pages still in writeback stay cached. It covers
+  // preadFully and pwriteFully (the default read and write paths), not the
+  // opt-in local-disjoint express stripes. A measurement knob, never a
+  // performance posture.
+  BoolEnvar OmpFileColdCache;
   // Create-on-write open semantics (default on): writable proxy opens add
   // O_CREAT so a fresh checkpoint write creates its file, removing the ENOENT
   // retry storm that deadlocked concurrent fresh opens. Set

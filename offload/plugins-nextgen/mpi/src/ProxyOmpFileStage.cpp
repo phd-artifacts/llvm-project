@@ -1555,6 +1555,7 @@ bool ProxyOmpFile::preadFully(int Fd, int64_t Offset, void *Buffer,
   if (ElapsedUsOut)
     *ElapsedUsOut = 0;
 
+  dropPageCache(Fd, Offset, Size, false);
   uint64_t TotalRead = 0;
   while (TotalRead < Size) {
     const auto ReadStart = std::chrono::steady_clock::now();
@@ -1668,7 +1669,22 @@ bool ProxyOmpFile::pwriteFully(int Fd, int64_t Offset, const void *Buffer,
 
   if (BytesWrittenOut)
     *BytesWrittenOut = TotalWritten;
+  dropPageCache(Fd, Offset, TotalWritten, true);
   return true;
+}
+
+void ProxyOmpFile::dropPageCache(int Fd, int64_t Offset, uint64_t Size,
+                                 bool AfterWrite) {
+  if (!OmpFileColdCache || Fd < 0 || Size == 0)
+    return;
+#if defined(__linux__)
+  // Start writeback without waiting, so the write keeps its own cost.
+  if (AfterWrite)
+    (void)::sync_file_range(Fd, static_cast<off64_t>(Offset),
+                            static_cast<off64_t>(Size), SYNC_FILE_RANGE_WRITE);
+#endif
+  (void)::posix_fadvise(Fd, static_cast<off_t>(Offset),
+                        static_cast<off_t>(Size), POSIX_FADV_DONTNEED);
 }
 
 void ProxyOmpFile::updateStageCoverageForWrite(

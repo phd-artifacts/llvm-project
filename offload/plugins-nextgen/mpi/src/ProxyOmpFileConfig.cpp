@@ -593,6 +593,7 @@ ProxyOmpFile::ProxyOmpFile(EventSystemTy &ES)
       OmpFileOpenCacheEnable("LIBOMPFILE_OPT_OPEN_CACHE", false),
       OmpFileOpenCacheKeepOpen("LIBOMPFILE_OPT_OPEN_CACHE_KEEP_OPEN", true),
       OmpFileOptStats("LIBOMPFILE_OPT_STATS", false),
+      OmpFileColdCache("LIBOMPFILE_OPT_COLD_CACHE", false),
       OmpFileOpenCreateOnWrite("LIBOMPFILE_OPEN_CREATE_ON_WRITE", true),
       OmpFileForceBlockingPwrite("LIBOMPFILE_MPP_FORCE_BLOCKING_PWRITE",
                                  false),
@@ -682,6 +683,9 @@ void ProxyOmpFile::initialize() {
             static_cast<long long>(OmpFileMPIFragmentSize.get()),
             (int)OmpFileCoherentReadRefresh);
   }
+  if (OmpFileColdCache)
+    fprintf(stderr, "MPIProxyDevice --> OMPFile cold-cache rank=%d enabled=1\n",
+            EventSystem.LocalRank);
   if (OmpFileOptStats || OmpFileOpenCacheEnable ||
       OmpFileStageMode != "off" || !OmpFileTopologyFile.empty()) {
     fprintf(stderr,
