@@ -2767,6 +2767,13 @@ typedef struct kmp_tdg_info {
   bool is_scheduled = false;
   std::atomic<kmp_int32>
       num_normal_tasks; // Number of TDG nodes without memory tasks
+  // First task start and last task end of the current run, in us on the
+  // high-resolution clock (0 = no task yet), and the span of the previous
+  // run, closed when the next replay starts (OMPCLUSTER_HEFT_IO_TUNE).
+  // Updated under graph_lock; zeroed by __kmp_allocate.
+  kmp_int64 span_start_us;
+  kmp_int64 span_end_us;
+  kmp_int64 last_span_us;
 } kmp_tdg_info_t;
 
 extern int __kmp_tdg_dot;
@@ -4840,6 +4847,19 @@ void __kmp_task_io_graph_ranges(
 // enough bytes back it.
 void __kmp_task_io_rates(double *local_us_per_byte,
                          double *remote_us_per_byte);
+// Fitted cost of a read range, t = ops * latency_us + bytes * us_per_byte,
+// over every completed recorded task's reads (writes always land on their
+// writer's proxy, so they say nothing about placement). The latency comes from
+// the reads on the owner and is shared by both sides; the remote rate is what
+// reads away from the owner add on top of it. A field is -1 until one MiB of
+// samples backs it; with a single transfer size the latency cannot be told
+// apart from the rate and is 0.
+struct kmp_task_io_model_t {
+  double latency_us;
+  double local_us_per_byte;
+  double remote_us_per_byte;
+};
+void __kmp_task_io_model(kmp_task_io_model_t *model);
 extern "C" {
 #endif
 // Declares a file range the next task this thread creates will touch, while its

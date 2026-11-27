@@ -52,6 +52,10 @@ HEFTContext::HEFTContext(kmp_tdg_info *tdg)
     CommMultiplier = std::stod(EnvStr);
   if (char *EnvStr = std::getenv("OMPCLUSTER_HEFT_COMP_ESTIMATOR"))
     CompEstimatorMin = std::string(EnvStr) == "min";
+  if (char *EnvStr = std::getenv("OMPCLUSTER_HEFT_COMP_POOL"))
+    CompPool = std::atoi(EnvStr) != 0;
+  if (char *EnvStr = std::getenv("OMPCLUSTER_HEFT_TIE_BREAK"))
+    TieBreak = std::atoi(EnvStr) != 0;
   if (char *EnvStr = std::getenv("OMPCLUSTER_HEFT_COMP_COST"))
     DefaultCompCost = std::stod(EnvStr);
   if (char *EnvStr = std::getenv("OMPCLUSTER_HEFT_COMM_COST"))
@@ -73,8 +77,19 @@ HEFTContext::HEFTContext(kmp_tdg_info *tdg)
     IoRemoteUsPerByteEnv = std::stod(EnvStr) / (1 << 20);
   if (char *EnvStr = std::getenv("OMPCLUSTER_HEFT_IO_REMOTE_MIN_RATIO"))
     IoRemoteMinRatio = std::stod(EnvStr);
+  IoRemoteMinRatioPrior = IoRemoteMinRatio;
+  if (char *EnvStr = std::getenv("OMPCLUSTER_HEFT_IO_TUNE"))
+    IoTune = std::atoi(EnvStr) != 0;
+  if (char *EnvStr = std::getenv("OMPCLUSTER_HEFT_IO_TUNE_MARGIN"))
+    IoTuneMargin = std::stod(EnvStr);
+  if (char *EnvStr = std::getenv("OMPCLUSTER_HEFT_KEEP_BEST"))
+    KeepBest = std::max(0, std::atoi(EnvStr));
   if (char *EnvStr = std::getenv("OMPCLUSTER_HEFT_IO_PREFETCH_PRICING"))
     IoPrefetchPricing = std::atoi(EnvStr) != 0;
+  if (char *EnvStr = std::getenv("OMPCLUSTER_HEFT_IO_COST_MODEL"))
+    IoLatencyModel = std::string(EnvStr) != "rate";
+  if (char *EnvStr = std::getenv("OMPCLUSTER_HEFT_IO_LATENCY_US"))
+    IoLatencyUsEnv = std::stod(EnvStr);
 
   buildDeviceTypeMap();
 }
@@ -118,10 +133,18 @@ double HEFTContext::localIoCost(TaskPtr Task) const {
   const kmp_int32 Node = KMP_TASKPTR_TO_TDG_TASKID(Task);
   if (Node < 0 || static_cast<size_t>(Node) >= IoRanges.size())
     return 0.0;
-  double Bytes = 0.0;
+  double Cost = 0.0;
   for (const kmp_task_io_entry_t &E : IoRanges[Node])
-    Bytes += static_cast<double>(E.bytes);
-  return Bytes * IoLocalUsPerByte;
+    if (E.bytes != 0)
+      Cost += ioRangeCost(E, false);
+  return Cost;
+}
+
+double HEFTContext::ioRangeCost(const kmp_task_io_entry_t &E,
+                                bool Remote) const {
+  return IoLatencyUs * std::max<kmp_uint32>(E.ops, 1) +
+         static_cast<double>(E.bytes) *
+             (Remote ? IoRemoteUsPerByte : IoLocalUsPerByte);
 }
 
 double HEFTContext::computeEST(TaskPtr Task, DeviceId Device) {
@@ -169,6 +192,106 @@ double HEFTContext::computeEFT(TaskPtr Task, DeviceId Device) {
   return EFT[Task][Device];
 }
 
+void HEFTContext::tuneIoFloor(kmp_int64 LastSpanUs) {
+  if (!IoEnabled || !IoTune || tdg == nullptr)
+    return;
+  constexpr double Lo = 0.0, Hi = 7.0, MinStep = 0.5;
+  IoFloorTuner &T = IoTuners[tdg->tdg_id];
+  const double Span = static_cast<double>(LastSpanUs);
+  auto fail = [&T]() {
+    if (!T.Flipped) {
+      T.Dir = -T.Dir;
+      T.Flipped = true;
+    } else {
+      T.Step /= 2.0;
+      T.Flipped = false;
+      if (T.Step < MinStep)
+        T.Done = true;
+    }
+  };
+  if (!T.Started) {
+    // The run just finished was the recording (or placed with another
+    // floor); start from the configured value.
+    T.Started = true;
+    T.Best = T.Trial = std::log2(std::max(1.0, IoRemoteMinRatioPrior));
+  } else if (Span > 0.0) {
+    ++T.Trials;
+    if (T.BestSpan < 0.0) {
+      T.BestSpan = Span;
+      T.Best = T.Trial;
+    } else if (T.Trial == T.Best) {
+      // Converged and re-running the best: average its noise in.
+      T.BestSpan = 0.5 * (T.BestSpan + Span);
+    } else if (Span < T.BestSpan * (1.0 - IoTuneMargin)) {
+      T.Best = T.Trial;
+      T.BestSpan = Span;
+      T.Flipped = false;
+    } else {
+      fail();
+    }
+    T.Trial = T.Best;
+    // A move clamped onto the best counts as a failed try.
+    for (int K = 0; K < 8 && !T.Done; ++K) {
+      const double Next = std::min(Hi, std::max(Lo, T.Best + T.Dir * T.Step));
+      if (std::fabs(Next - T.Best) > 1e-9) {
+        T.Trial = Next;
+        break;
+      }
+      fail();
+    }
+  }
+  IoRemoteMinRatio = std::exp2(T.Trial);
+  fprintf(stderr,
+          "[heft-io] tune tdg=%d last_span_us=%lld trials=%d trial_ratio=%.2f "
+          "best_ratio=%.2f best_span_us=%.0f step=%.2f done=%d\n",
+          tdg->tdg_id, static_cast<long long>(LastSpanUs), T.Trials,
+          IoRemoteMinRatio, std::exp2(T.Best), T.BestSpan, T.Step,
+          T.Done ? 1 : 0);
+  fflush(stderr);
+}
+
+void HEFTContext::scorePlacement(kmp_int64 LastSpanUs) {
+  if (KeepBest <= 0 || tdg == nullptr)
+    return;
+  KeptPlacement &K = Kept[tdg->tdg_id];
+  const double Span = static_cast<double>(LastSpanUs);
+  // Last is empty after the recording run, which HEFT did not place.
+  if (!K.Frozen && !K.Last.empty() && Span > 0.0) {
+    ++K.Scored;
+    if (K.BestSpan < 0.0 || Span < K.BestSpan) {
+      K.Best = K.Last;
+      K.BestSpan = Span;
+    }
+    if (K.Scored >= KeepBest)
+      K.Frozen = true;
+  }
+  K.Last.clear();
+  fprintf(stderr,
+          "[heft-io] keep tdg=%d last_span_us=%lld scored=%d best_span_us=%.0f "
+          "frozen=%d tasks=%zu\n",
+          tdg->tdg_id, static_cast<long long>(LastSpanUs), K.Scored,
+          K.BestSpan, K.Frozen ? 1 : 0, K.Best.size());
+  fflush(stderr);
+}
+
+const DeviceId *HEFTContext::keptDevice(kmp_int32 TaskId) const {
+  if (KeepBest <= 0 || tdg == nullptr)
+    return nullptr;
+  const auto KIt = Kept.find(tdg->tdg_id);
+  if (KIt == Kept.end() || !KIt->second.Frozen)
+    return nullptr;
+  const auto It = KIt->second.Best.find(TaskId);
+  return It != KIt->second.Best.end() ? &It->second : nullptr;
+}
+
+void HEFTContext::notePlacement(kmp_int32 TaskId, const DeviceId &Device) {
+  if (KeepBest <= 0 || tdg == nullptr)
+    return;
+  KeptPlacement &K = Kept[tdg->tdg_id];
+  if (!K.Frozen)
+    K.Last.insert_or_assign(TaskId, Device);
+}
+
 void HEFTContext::loadIoModel() {
   IoRanges.clear();
   IoOwner.clear();
@@ -182,9 +305,25 @@ void HEFTContext::loadIoModel() {
   // Defaults before any measurement: 1 GB/s on the owner, a third of that
   // away from it. A measured rate replaces its default; a single measured
   // rate sets the other one through the same ratio.
+  // The latency model (the default) fits a per-operation latency and per-byte
+  // rates on read ranges (__kmp_task_io_model); the rate model divides all
+  // measured time, writes included, by bytes (__kmp_task_io_rates), which
+  // turns a small file's fixed cost into a huge per-byte rate that the floor
+  // below then multiplies.
   constexpr double DefaultLocal = 1e-3, DefaultRatio = 3.0;
   double Local = -1.0, Remote = -1.0;
-  __kmp_task_io_rates(&Local, &Remote);
+  IoLatencyUs = 0.0;
+  if (IoLatencyModel) {
+    kmp_task_io_model_t Model;
+    __kmp_task_io_model(&Model);
+    Local = Model.local_us_per_byte;
+    Remote = Model.remote_us_per_byte;
+    IoLatencyUs = std::max(0.0, Model.latency_us);
+  } else {
+    __kmp_task_io_rates(&Local, &Remote);
+  }
+  if (IoLatencyUsEnv >= 0.0)
+    IoLatencyUs = IoLatencyUsEnv;
   IoLocalSource = Local >= 0.0 ? "measured" : "default";
   IoRemoteSource = Remote >= 0.0 ? "measured" : "default";
   if (Local < 0.0)
@@ -208,9 +347,11 @@ void HEFTContext::loadIoModel() {
 
   // With prefetch tasks, a remote read of a file one predecessor writes is
   // read into the reader's proxy right after the writer (addIoTasks), so the
-  // reader pays the local rate wherever it runs and the file gives no reason
+  // reader pays the local cost wherever it runs and the file gives no reason
   // to prefer a device. Mirrors addIoTasks' condition, by file rather than
-  // by range.
+  // by range. (Charging the part of the transfer the reader's start does not
+  // hide was tried in Nov 2026 and lost on AMD: it bought locality at the
+  // cost of balance.)
   // The recording run inserts no I/O tasks (addIoTasks), so it keeps the
   // remote price.
   if (!IoEnabled || !IoPrefetchPricing ||
@@ -290,11 +431,10 @@ double HEFTContext::computeIoCost(TaskPtr Task, DeviceId Device,
     // as local: it gives no reason to prefer a device.
     const bool Remote = Owner >= 0 && Owner != Dev;
     // A prefetched read is still counted as remote bytes, but costs the
-    // reader the local rate.
+    // reader the local price.
     const bool Prefetch = Remote && Prefetched != IoPrefetched.end() &&
                           Prefetched->second.count(E.path_key) != 0;
-    Cost += static_cast<double>(E.bytes) *
-            (Remote && !Prefetch ? IoRemoteUsPerByte : IoLocalUsPerByte);
+    Cost += ioRangeCost(E, Remote && !Prefetch);
     if (Remote && RemoteBytes != nullptr)
       *RemoteBytes += E.bytes;
   }
@@ -336,12 +476,15 @@ void HEFTContext::reportIoModel(kmp_int32 TdgId) const {
   fprintf(stderr,
           "[heft-io] summary tdg=%d enabled=%d io_tasks=%llu bytes=%llu "
           "remote_bytes=%llu io_cost_us=%.0f local_us_per_mb=%.1f local_src=%s "
-          "remote_us_per_mb=%.1f remote_src=%s\n",
+          "remote_us_per_mb=%.1f remote_src=%s latency_us=%.1f model=%s "
+          "prefetch_pricing=%d tie_break=%d tie_moves=%d\n",
           TdgId, IoEnabled ? 1 : 0, static_cast<unsigned long long>(IoTasks),
           static_cast<unsigned long long>(IoBytes),
           static_cast<unsigned long long>(IoRemoteBytes), IoCostUs,
           IoLocalUsPerByte * (1 << 20), IoLocalSource,
-          IoRemoteUsPerByte * (1 << 20), IoRemoteSource);
+          IoRemoteUsPerByte * (1 << 20), IoRemoteSource, IoLatencyUs,
+          IoLatencyModel ? "latency" : "rate", IoPrefetchPricing ? 1 : 0,
+          TieBreak ? 1 : 0, TieMoves);
   fflush(stderr);
 }
 
@@ -375,13 +518,45 @@ double HEFTContext::scheduleTaskOnBestRank(TaskPtr Task) {
                                    [&Key](const auto &L, const auto &R) {
                                      return Key(L.second) < Key(R.second);
                                    });
+  DeviceId Best = BestRank->first;
 
-  DeviceAvail[BestRank->first] = scheduleTask(Task, BestRank->first);
-  return DeviceAvail[BestRank->first];
+  // EFTs is an unordered map, so a tie goes to whichever device it visits
+  // first, the same one every time, and with pooled costs the tasks of a wide
+  // level tie on every idle device. Give a tie to the device that holds the
+  // fewest tasks of this placement, then the lowest rank and thread
+  // (OMPCLUSTER_HEFT_TIE_BREAK, on by default).
+  if (TieBreak && std::isfinite(BestRank->second)) {
+    const double Min = BestRank->second;
+    const double Tol = 1e-9 * std::max(1.0, std::fabs(Min));
+    auto Load = [this](const DeviceId &D) {
+      const auto It = PlacedTasks.find(D);
+      return It != PlacedTasks.end() ? It->second : 0;
+    };
+    kmp_int32 BestLoad = Load(Best);
+    for (const auto &[D, V] : EFTs) {
+      if (!std::isfinite(V) || V - Min > Tol)
+        continue;
+      const kmp_int32 L = Load(D);
+      const bool Lower = D.Rank < Best.Rank ||
+                         (D.Rank == Best.Rank && D.Thread < Best.Thread);
+      if (L < BestLoad || (L == BestLoad && Lower)) {
+        Best = D;
+        BestLoad = L;
+      }
+    }
+    if (!(Best == BestRank->first))
+      ++TieMoves;
+  }
+
+  ++PlacedTasks[Best];
+  notePlacement(KMP_TASKPTR_TO_TASKID(Task), Best);
+  DeviceAvail[Best] = scheduleTask(Task, Best);
+  return DeviceAvail[Best];
 }
 
 void HEFTContext::forceScheduleTask(TaskPtr Task, DeviceId Device) {
   computeEFT(Task, Device);
+  ++PlacedTasks[Device];
   DeviceAvail[Device] = scheduleTask(Task, Device);
 }
 
@@ -418,6 +593,8 @@ void HEFTContext::clear() {
   AFT.clear();
   UpwardRank.clear();
   DeviceAvail.clear();
+  PlacedTasks.clear();
+  TieMoves = 0;
   CommunicationCost.clear();
   AverageComputationCost.clear();
   ComputationCost.clear();
@@ -1106,6 +1283,61 @@ void HEFTContext::interpolateCompCost(kmp_int32 scheduling_iteration_counter,
     }
   }
 
+  // Pool each task's samples over the devices of one type and give every
+  // device of that type the pooled cost: the minimum of the per-device
+  // minima under the min estimator, else the sample-weighted mean. A device
+  // the task never ran on then needs no interpolation when another device of
+  // its type has a sample.
+  if (CompPool) {
+    const bool Typed = heterogeneousInterpolation && deviceTypeNumber > 1;
+    const kmp_int32 NumDevices = __kmpc_get_num_devices();
+    auto TypeOf = [&](kmp_int32 Device) {
+      if (!Typed)
+        return 0;
+      auto It = deviceTypeMap.find(Device);
+      return It != deviceTypeMap.end() ? It->second : 0;
+    };
+    bool Incomplete = false;
+    for (auto Taskptr : TopologicalOrder(tdg)) {
+      if (isTargetDataTask(*Taskptr))
+        continue;
+      const auto &Record = tdg->record_map[KMP_TASKPTR_TO_TDG_TASKID(Taskptr)];
+      // type -> (min, weighted sum, sample count)
+      struct Pool {
+        double Min = -1.0, Sum = 0.0, N = 0.0;
+      };
+      std::unordered_map<int, Pool> Pools;
+      for (kmp_int32 Device = 0; Device < NumDevices; Device++) {
+        const kmp_recorded_task_time_t &Time = Record.task_time[Device];
+        if (!Time.iteration_number)
+          continue;
+        Pool &P = Pools[TypeOf(Device)];
+        const double DeviceMin =
+            Time.min_time >= 0 ? Time.min_time : Time.mean_time;
+        if (P.Min < 0 || DeviceMin < P.Min)
+          P.Min = DeviceMin;
+        P.Sum += static_cast<double>(Time.mean_time) * Time.iteration_number;
+        P.N += Time.iteration_number;
+      }
+      for (kmp_int32 Device = 0; Device < NumDevices; Device++) {
+        auto It = Pools.find(TypeOf(Device));
+        if (It == Pools.end()) { // no sample on any device of this type
+          Incomplete = true;
+          continue;
+        }
+        const Pool &P = It->second;
+        const double Cost =
+            std::max(1.0, CompEstimatorMin ? P.Min : P.Sum / P.N);
+        ComputationCost[Taskptr][Device] = Cost;
+        if (Typed)
+          device_restricted_CompCost[It->first][Taskptr][Device] = Cost;
+      }
+    }
+    if (is_incomplete_profile && !Incomplete)
+      InterpKind = "pooled";
+    is_incomplete_profile = Incomplete;
+  }
+
   printCompCostMatrices();
   // We could simplify these ifs with a switch into computeAvgCompCosts()
 
@@ -1160,9 +1392,9 @@ void HEFTContext::printInterpolation(kmp_int32 iteration) const {
     }
   fprintf(stderr,
           "[heft-io] interp tdg=%d iter=%d kind=%s fallback_pairs=%d "
-          "costs=%d nonfinite_costs=%d\n",
+          "costs=%d nonfinite_costs=%d pool=%d\n",
           tdg ? tdg->tdg_id : -1, iteration, InterpKind, InterpFallbackPairs,
-          Costs, NonFinite);
+          Costs, NonFinite, CompPool ? 1 : 0);
   fflush(stderr);
 }
 
@@ -1345,6 +1577,12 @@ void HEFTScheduler::scheduleGraph() {
     // If the user specifies a device for a task, it must be executed there
     if (hasSpecifiedDevice(Task) != 0) {
       Ctx.forceScheduleTask(Task, DeviceId(Task->target_data->device_id + 1));
+      continue;
+    }
+
+    // A frozen best placement (OMPCLUSTER_HEFT_KEEP_BEST) replays as is.
+    if (const DeviceId *Kept = Ctx.keptDevice(KMP_TASKPTR_TO_TASKID(Task))) {
+      Ctx.forceScheduleTask(Task, *Kept);
       continue;
     }
 
@@ -1674,6 +1912,12 @@ void HEFTScheduler::acquireNewGraphPost() {
   KG_TRACE(10, ("[HEFT]: AcquireNewGraphPost (start)\n"));
   Ctx.clear();
   Ctx.setTaskMap(__kmpc_curr_tdg_idx());
+  {
+    kmp_tdg_info *Tdg = __kmpc_find_tdg(__kmpc_curr_tdg_idx());
+    const kmp_int64 LastSpanUs = Tdg != nullptr ? Tdg->last_span_us : 0;
+    Ctx.scorePlacement(LastSpanUs);
+    Ctx.tuneIoFloor(LastSpanUs);
+  }
   Ctx.loadIoModel();
   dumpTaskGraph();
   Ctx.interpolateCompCost(scheduling_iteration_counter, initial_schedule_policy,

@@ -208,6 +208,9 @@ public:
   /// \param RemoteBytes if not null, receives the bytes predicted remote.
   /// File I/O of the task at the local rate (0 with the term off).
   double localIoCost(TaskPtr Task) const;
+  /// Cost of one range on or away from its owner: latency per operation plus
+  /// bytes at the local or the remote rate.
+  double ioRangeCost(const kmp_task_io_entry_t &E, bool Remote) const;
   double computeIoCost(TaskPtr Task, DeviceId Device,
                        kmp_uint64 *RemoteBytes = nullptr) const;
 
@@ -305,6 +308,11 @@ private:
   UpwardRankMap UpwardRank;
   /// Device availability
   DeviceAvailMap DeviceAvail;
+  /// Tasks placed on each device in the current placement, for tie-breaking
+  std::unordered_map<DeviceId, kmp_int32, DeviceId::Hash> PlacedTasks;
+  /// Placements in the current pass that the tie-break moved off the first
+  /// device with the minimum EFT, for the summary line
+  kmp_int32 TieMoves = 0;
   /// Communication map
   CommunicationMap CommunicationCost;
   /// Average Computation map
@@ -347,20 +355,86 @@ private:
   /// traded locality for balance and lost on RTM and Cholesky, and 24 was the
   /// lowest floor that gained on both on AMD.
   double IoRemoteMinRatio = 24.0;
+  /// The floor as configured; the replay tuner starts from it.
+  double IoRemoteMinRatioPrior = 24.0;
+  /// Tune the floor across replays by their measured span
+  /// (OMPCLUSTER_HEFT_IO_TUNE, off by default). The floor stands in for a
+  /// cost the requester's timer does not see (the owner's service and its
+  /// interference with the owner's own tasks), so no per-read sample can
+  /// calibrate it; the span of the replay it produced can. Each replay tries
+  /// one value; a coordinate search on log2(floor) over [0, 7] keeps a move
+  /// that shortens the span by more than OMPCLUSTER_HEFT_IO_TUNE_MARGIN
+  /// (default 0.02) and halves its step after a failure both ways, down to
+  /// a step of 0.5.
+  bool IoTune = false;
+  double IoTuneMargin = 0.02;
+  struct IoFloorTuner {
+    bool Started = false, Flipped = false, Done = false;
+    double Trial = 0.0, Best = 0.0, BestSpan = -1.0, Step = 2.0, Dir = 1.0;
+    kmp_int32 Trials = 0;
+  };
+  /// Per TDG id; kept across placements (clear() does not touch it).
+  std::unordered_map<kmp_int32, IoFloorTuner> IoTuners;
+  /// Feed the span of the run just finished to the TDG's tuner and set
+  /// IoRemoteMinRatio for the next placement.
+  void tuneIoFloor(kmp_int64 LastSpanUs);
+  /// Reuse the best placement once enough replays have been scored
+  /// (OMPCLUSTER_HEFT_KEEP_BEST=K, 0 = off, the default). Each HEFT
+  /// placement is recorded and scored by the span of the replay that ran it;
+  /// after K scored placements, the one with the shortest span is replayed
+  /// as is and HEFT stops re-planning that TDG. HEFT's own placement leaves
+  /// devices idle on cross-device dependencies its per-task costs cannot see,
+  /// and the measured span is the only signal that does see them.
+  kmp_int32 KeepBest = 0;
+  struct KeptPlacement {
+    std::unordered_map<kmp_int32, DeviceId> Last, Best;
+    double BestSpan = -1.0;
+    kmp_int32 Scored = 0;
+    bool Frozen = false;
+  };
+  /// Per TDG id; kept across placements (clear() does not touch it).
+  std::unordered_map<kmp_int32, KeptPlacement> Kept;
+  /// Score the placement the run just finished used, and freeze the best one
+  /// once KeepBest placements are scored.
+  void scorePlacement(kmp_int64 LastSpanUs);
+  /// The frozen device for a task, or nullptr when HEFT should place it.
+  const DeviceId *keptDevice(kmp_int32 TaskId) const;
+  /// Record a placed task's device for scorePlacement.
+  void notePlacement(kmp_int32 TaskId, const DeviceId &Device);
   /// File ranges of every node, indexed by the node's TDG task id.
   std::vector<std::vector<kmp_task_io_entry_t>> IoRanges;
   /// Owner predicted for each file (path key) by the tasks scheduled so far.
   std::unordered_map<kmp_uint64, kmp_int32> IoOwner;
-  /// Price reads a prefetch task will serve at the local rate
+  /// Price reads a prefetch task will serve at the local cost
   /// (OMPCLUSTER_HEFT_IO_PREFETCH_PRICING, on by default; it applies only
   /// when OMPCLUSTER_HEFT_IO_TASKS includes prefetch).
   bool IoPrefetchPricing = true;
+  /// Fit a per-operation latency next to the per-byte rates, on read ranges
+  /// (OMPCLUSTER_HEFT_IO_COST_MODEL=latency, the default), or divide every
+  /// measured range's time by its bytes (=rate).
+  bool IoLatencyModel = true;
+  /// Microseconds per operation charged on both sides of the owner, and the
+  /// value set through OMPCLUSTER_HEFT_IO_LATENCY_US (or -1).
+  double IoLatencyUs = 0.0;
+  double IoLatencyUsEnv = -1.0;
   /// Use each (task, device)'s smallest profiled time instead of the running
   /// mean (OMPCLUSTER_HEFT_COMP_ESTIMATOR=min; default mean). The profile is
   /// measured from the task's start on the origin, so a task that waited
   /// behind another on its proxy books the wait as compute and the mean
   /// steers later replays away from that device.
   bool CompEstimatorMin = false;
+  /// Give a task one cost on every device of a type, pooled from its samples
+  /// on all of them (OMPCLUSTER_HEFT_COMP_POOL, on by default; 0 keeps one
+  /// cost per (task, device)). A sample runs from the task's start on the
+  /// origin, so it carries the wait behind other work on its proxy: the same
+  /// kernel measured 15 ms on one device and 700 ms on another in one replay
+  /// (Nov 2026 workflow screen), and per-device costs steered identical tasks
+  /// onto whichever device happened to look fast.
+  bool CompPool = true;
+  /// Break EFT ties toward the device with the fewest tasks of the placement
+  /// (OMPCLUSTER_HEFT_TIE_BREAK, on by default; 0 keeps the first device the
+  /// EFT map visits).
+  bool TieBreak = true;
   /// Per node, the files it reads that exactly one predecessor writes and it
   /// does not write itself: the reads addIoTasks prefetches when remote.
   std::unordered_map<kmp_int32, std::unordered_set<kmp_uint64>> IoPrefetched;

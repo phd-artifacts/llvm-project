@@ -797,10 +797,24 @@ static void compareDeclaredIo(const std::vector<kmp_task_io_entry_t> &declared,
 // Running sums behind __kmp_task_io_rates: time and bytes of every observed
 // range, split by whether the device that ran the task owned the file.
 namespace {
+// Least-squares sums of t = a * ops + b * MiB over read ranges, behind
+// __kmp_task_io_model.
+struct TaskIoFit {
+  double soo = 0.0, sox = 0.0, sxx = 0.0, sto = 0.0, stx = 0.0, bytes = 0.0;
+  void add(double ops, double mib, double us, double b) {
+    soo += ops * ops;
+    sox += ops * mib;
+    sxx += mib * mib;
+    sto += us * ops;
+    stx += us * mib;
+    bytes += b;
+  }
+};
 struct TaskIoRates {
   std::mutex lock;
   double local_us = 0.0, remote_us = 0.0;
   double local_bytes = 0.0, remote_bytes = 0.0;
+  TaskIoFit local_reads, remote_reads;
 };
 TaskIoRates &taskIoRates() {
   static TaskIoRates *const rates = new TaskIoRates();
@@ -824,6 +838,13 @@ static void noteTaskIoRates(const std::vector<kmp_task_io_entry_t> &entries,
       rates.remote_us += e.seconds * 1e6;
       rates.remote_bytes += static_cast<double>(e.bytes);
     }
+    if (e.is_write)
+      continue;
+    TaskIoFit &fit = e.owner_rank == device ? rates.local_reads
+                                            : rates.remote_reads;
+    fit.add(std::max<kmp_uint32>(e.ops, 1),
+            static_cast<double>(e.bytes) / (1 << 20), e.seconds * 1e6,
+            static_cast<double>(e.bytes));
   }
 }
 
@@ -839,6 +860,40 @@ void __kmp_task_io_rates(double *local_us_per_byte,
   *remote_us_per_byte = rates.remote_bytes >= MinBytes
                             ? rates.remote_us / rates.remote_bytes
                             : -1.0;
+}
+
+void __kmp_task_io_model(kmp_task_io_model_t *model) {
+  constexpr double MinBytes = 1 << 20, PerMiB = 1.0 / (1 << 20);
+  model->latency_us = model->local_us_per_byte = model->remote_us_per_byte =
+      -1.0;
+  TaskIoRates &rates = taskIoRates();
+  std::lock_guard<std::mutex> guard(rates.lock);
+  const TaskIoFit &l = rates.local_reads, &r = rates.remote_reads;
+  double latency = 0.0;
+  if (l.bytes >= MinBytes && l.sxx > 0.0) {
+    // A fresh file pays a fixed open and first-touch cost whatever its size;
+    // a per-byte rate alone spreads it over the bytes, and a 64 KiB file then
+    // looks 50x slower per byte than a 4 MiB one.
+    const double det = l.soo * l.sxx - l.sox * l.sox;
+    double a = -1.0, b = -1.0;
+    if (det > 1e-9 * l.soo * l.sxx) {
+      a = (l.sto * l.sxx - l.stx * l.sox) / det;
+      b = (l.soo * l.stx - l.sox * l.sto) / det;
+    }
+    if (a < 0.0) { // one transfer size, or a fit that wants negative latency
+      a = 0.0;
+      b = l.stx / l.sxx;
+    } else if (b < 0.0) { // bigger reads were not slower: all latency
+      b = 0.0;
+      a = l.sto / l.soo;
+    }
+    latency = a;
+    model->latency_us = a;
+    model->local_us_per_byte = b * PerMiB;
+  }
+  if (r.bytes >= MinBytes && r.sxx > 0.0)
+    model->remote_us_per_byte =
+        std::max(0.0, (r.stx - latency * r.sox) / r.sxx) * PerMiB;
 }
 
 void __kmp_task_io_graph_ranges(
