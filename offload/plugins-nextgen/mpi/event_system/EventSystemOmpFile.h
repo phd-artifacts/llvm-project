@@ -149,6 +149,7 @@ using ompfile::OmpFileIOHint;
 using ompfile::OmpFileIORequestFlags;
 using ompfile::OMPFILE_IO_REQUEST_PLACEMENT_ONLY;
 using ompfile::OMPFILE_IO_REQUEST_BIND_WRITER;
+using ompfile::OMPFILE_IO_REQUEST_BIND_FIRST_READ;
 using ompfile::OmpFileIORequest;
 using ompfile::OmpFileIOPlan;
 using ompfile::OMPFILE_SCHED_BATCH_ABI_VERSION;

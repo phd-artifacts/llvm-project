@@ -110,6 +110,7 @@ llvm_add_tool(OPENMP llvm-offload-mpi-proxy-device
   src/ProxyDevice.cpp
   src/ProxyOmpFileConfig.cpp
   src/ProxyOmpFileStage.cpp
+  src/ProxyOmpFileCompress.cpp
   src/ProxyOmpFileServer.cpp
   src/ProxyOmpFileStats.cpp
   src/ProxyOmpFileForward.cpp

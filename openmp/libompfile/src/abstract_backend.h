@@ -31,12 +31,14 @@ public:
                       size_t size) = 0;
 
   // Move file_id's remote handle to a handle opened on new_rank and close the
-  // old one. Only for a handle that has done no I/O (the writer bind).
+  // old one. Only for a handle that has done no I/O (the writer bind, or the
+  // first-read bind when first_read is set).
   virtual int rebindRemoteOwner(int file_id, const char *filename,
-                                int new_rank) {
+                                int new_rank, bool first_read = false) {
     (void)file_id;
     (void)filename;
     (void)new_rank;
+    (void)first_read;
     errno = ENOTSUP;
     return -1;
   }

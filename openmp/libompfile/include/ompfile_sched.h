@@ -70,6 +70,11 @@ enum OmpFileIORequestFlags : int32_t {
   // moved owner counts a live handle on ClientRank; the client releases the
   // old one with a release-only CLOSE.
   OMPFILE_IO_REQUEST_BIND_WRITER = 1 << 2,
+  // With BIND_WRITER: the bind is for a first read, not a write. The headnode
+  // then also requires that this is the path's first OPEN ever, so a file
+  // the graph only reads is owned where its first reader ran and never
+  // follows a later reader away from its warm page cache.
+  OMPFILE_IO_REQUEST_BIND_FIRST_READ = 1 << 3,
 };
 
 struct OmpFileIORequest {

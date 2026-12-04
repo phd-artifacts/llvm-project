@@ -216,6 +216,8 @@ private:
   uint64_t NextGlobalFileId = 1;
   uint64_t NextHandlerTieBreaker = 0;
   uint64_t NextWriteSequence = 1;
+  // Paths each worker owns through a first-read bind, to balance them.
+  std::unordered_map<int, uint64_t> ReadBoundPaths;
 };
 
 #endif // _MPI_PROXY_OMPFILE_HEADNODE_MANAGER_H_

@@ -137,6 +137,10 @@ struct ClientConfig {
   BoolKnob WriteBatchWindowAdaptive;
   BoolKnob TwoPhaseWindowAdaptive;
   BoolKnob SchedOncePerHandle;
+  // LIBOMPFILE_OPT_READER_BIND (default on): a proxy's first read of a path
+  // that was never opened before moves its owner to that proxy, as a first
+  // write does for every new path.
+  BoolKnob ReaderBind;
   U64Knob WriteBatchMaxBatchBytes;
   // LIBOMPFILE_TILE_FRESHNESS_WRITE_MODE: exactly write-back -> false,
   // exactly write-through -> true, otherwise the stage write mode decides.
@@ -205,6 +209,7 @@ struct ClientConfig {
         BoolKnob::read("LIBOMPFILE_OPT_TWO_PHASE_WINDOW_ADAPTIVE", false);
     C.SchedOncePerHandle =
         BoolKnob::read("LIBOMPFILE_OPT_SCHED_ONCE_PER_HANDLE", false);
+    C.ReaderBind = BoolKnob::read("LIBOMPFILE_OPT_READER_BIND", true);
     C.WriteBatchMaxBatchBytes =
         U64Knob::read("LIBOMPFILE_OPT_WRITE_BATCH_MAX_BATCH_BYTES");
     {

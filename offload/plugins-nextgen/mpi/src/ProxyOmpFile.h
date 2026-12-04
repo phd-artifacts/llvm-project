@@ -59,6 +59,7 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -415,6 +416,31 @@ struct ProxyOmpFile {
                   uint64_t *BytesReadOut, uint64_t *ElapsedUsOut,
                   int &ErrnoOut);
   void dropPageCache(int Fd, int64_t Offset, uint64_t Size, bool AfterWrite);
+  /// LIBOMPFILE_OPT_CACHE_LIMIT_MB: touch a range in the emulated page cache
+  /// (see EmulatedCache), dropping it first on a read miss.
+  void touchEmulatedCache(int Fd, int64_t Offset, uint64_t Size,
+                          bool AfterWrite);
+  // LIBOMPFILE_OPT_COMPRESS_LEVEL (ProxyOmpFileCompress.cpp): the source
+  // read and write paths. Both are preadFully/pwriteFully when compression is
+  // off; BytesRead/BytesWritten are always logical (uncompressed) bytes.
+  void initCompression();
+  bool sourcePread(int Fd, int64_t Offset, void *Buffer, uint64_t Size,
+                   uint64_t *BytesReadOut, uint64_t *ElapsedUsOut,
+                   int &ErrnoOut);
+  bool sourcePwrite(int Fd, int64_t Offset, const void *Buffer, uint64_t Size,
+                    uint64_t *BytesWrittenOut, uint64_t *ElapsedUsOut,
+                    int &ErrnoOut);
+  struct CompressHeaderView {
+    uint64_t RawSize;
+    uint64_t StoredSize;
+  };
+  int compressReadableFd(int Fd, int &OwnedOut, int &ErrnoOut);
+  bool decodeCompressedObject(int Fd, const CompressHeaderView &H,
+                              const char *Prefix, uint64_t PrefixLen,
+                              std::unique_ptr<char[]> &RawOut,
+                              uint64_t *StoredReadOut, uint64_t *ElapsedUsOut,
+                              int &ErrnoOut);
+  bool expandCompressedObject(int Fd, int &ErrnoOut);
   void recordStageWriteFsync(std::chrono::steady_clock::time_point Start);
   void recordSourcePwrite(uint64_t RequestedBytes, uint64_t BytesWritten,
                           uint64_t ElapsedUs);
@@ -586,6 +612,107 @@ private:
   // opt-in local-disjoint express stripes. A measurement knob, never a
   // performance posture.
   BoolEnvar OmpFileColdCache;
+  // LIBOMPFILE_OPT_CACHE_LIMIT_MB (default 0, off): an emulated page cache of
+  // this many MiB per proxy, for working sets that outgrow memory only at
+  // sizes the reference check cannot reach. The proxy keeps the ranges it
+  // read or wrote in LRU order; once their bytes pass the limit the oldest
+  // are written back and dropped (POSIX_FADV_DONTNEED), and a read of a range
+  // not in the list drops it first, so it goes to the device. A range is
+  // tracked by (device, inode, offset, size); overlapping ranges of
+  // different sizes count twice. Same paths as LIBOMPFILE_OPT_COLD_CACHE,
+  // which takes precedence. HEFT reads the same variable as its default
+  // OMPCLUSTER_HEFT_IO_CACHE_MB. A measurement knob.
+  IntEnvar OmpFileCacheLimitMb;
+  // LIBOMPFILE_OPT_COMPRESS_LEVEL (default 0, off; a zstd level otherwise):
+  // the proxy stores a whole-object source write (offset 0, covering the
+  // file, at least LIBOMPFILE_OPT_COMPRESS_MIN_BYTES, default 4096) as a
+  // 32-byte header plus a zstd frame, keeping the logical size, and source
+  // reads decompress it; any other write expands the object to raw first.
+  // Off with the stage or the local-disjoint paths, which copy raw ranges.
+  // Files written this way are readable only through the runtime with the
+  // knob on. libzstd.so.1 is dlopen'ed. See ProxyOmpFileCompress.cpp.
+  IntEnvar OmpFileCompressLevel;
+  IntEnvar OmpFileCompressMinBytes;
+  // LIBOMPFILE_OPT_COMPRESS_THREADS (default 1): a whole-object write of at
+  // least two chunks (256 KiB each) is split into up to this many chunks,
+  // compressed in parallel and stored as concatenated zstd frames; a read
+  // decodes the frames of any object in parallel with the same bound. The
+  // format is unchanged, so either setting reads the other's objects.
+  IntEnvar OmpFileCompressThreads;
+  bool OmpFileCompressActive = false;
+  struct {
+    size_t (*CompressBound)(size_t) = nullptr;
+    size_t (*Compress)(void *, size_t, const void *, size_t, int) = nullptr;
+    size_t (*Decompress)(void *, size_t, const void *, size_t) = nullptr;
+    unsigned (*IsError)(size_t) = nullptr;
+    // Optional (frame walking for parallel decode); null keeps one call.
+    size_t (*FindFrameCompressedSize)(const void *, size_t) = nullptr;
+    unsigned long long (*GetFrameContentSize)(const void *, size_t) = nullptr;
+  } Zstd;
+  std::atomic<uint64_t> OmpFileStatsCompressWrites{0};
+  std::atomic<uint64_t> OmpFileStatsCompressRawBytes{0};
+  std::atomic<uint64_t> OmpFileStatsCompressStoredBytes{0};
+  std::atomic<uint64_t> OmpFileStatsCompressSkipped{0};
+  std::atomic<uint64_t> OmpFileStatsCompressExpansions{0};
+  // Hole punches over a raw tail left allocated (first compressed write of
+  // an object that was stored raw); rewrites of a compressed object skip it.
+  std::atomic<uint64_t> OmpFileStatsCompressPunches{0};
+  std::atomic<uint64_t> OmpFileStatsCompressUs{0};
+  std::atomic<uint64_t> OmpFileStatsDecompressReads{0};
+  std::atomic<uint64_t> OmpFileStatsDecompressStoredBytes{0};
+  std::atomic<uint64_t> OmpFileStatsDecompressUs{0};
+  struct EmulatedCache {
+    struct Range {
+      dev_t Dev;
+      ino_t Ino;
+      int64_t Offset;
+      uint64_t Size;
+    };
+    struct RangeKeyHash {
+      size_t operator()(const std::tuple<dev_t, ino_t, int64_t, uint64_t> &K)
+          const {
+        size_t H = std::hash<uint64_t>()(static_cast<uint64_t>(std::get<0>(K)));
+        H = H * 1000003u ^ std::hash<uint64_t>()(std::get<1>(K));
+        H = H * 1000003u ^ std::hash<int64_t>()(std::get<2>(K));
+        return H * 1000003u ^ std::hash<uint64_t>()(std::get<3>(K));
+      }
+    };
+    struct InodeHash {
+      size_t operator()(const std::pair<dev_t, ino_t> &K) const {
+        return std::hash<uint64_t>()(static_cast<uint64_t>(K.first)) * 31u ^
+               std::hash<uint64_t>()(K.second);
+      }
+    };
+    std::mutex Mutex;
+    std::list<Range> Lru; // most recent first
+    std::unordered_map<std::tuple<dev_t, ino_t, int64_t, uint64_t>,
+                       std::list<Range>::iterator, RangeKeyHash>
+        Index;
+    // A dup of one descriptor per inode with ranges in the list, so an
+    // eviction can drop pages after the file's own descriptor is closed.
+    std::unordered_map<std::pair<dev_t, ino_t>, std::pair<int, uint64_t>,
+                       InodeHash>
+        Fds;
+    uint64_t Bytes = 0;
+    uint64_t Hits = 0, Misses = 0, Evictions = 0;
+  } EmuCache;
+  // LIBOMPFILE_OPT_COMPRESS_LEVEL: one mutex per inode, held across a
+  // compressed write, an expansion and a decoding read, so a whole-object
+  // write never races a disjoint write that expands the same object. Files
+  // stay parallel with each other. Assumes one proxy does a file's source
+  // I/O at a time, which owner placement gives. TailHole, read and written
+  // under M, records that this proxy already punched the dead tail past the
+  // frame, so a rewrite of a compressed object skips the punch (one
+  // filesystem round trip per write otherwise); a raw write clears it.
+  struct CompressObject {
+    std::mutex M;
+    bool TailHole = false;
+  };
+  std::mutex OmpFileCompressLockMutex;
+  std::unordered_map<std::pair<dev_t, ino_t>, std::shared_ptr<CompressObject>,
+                     EmulatedCache::InodeHash>
+      OmpFileCompressLocks;
+  std::shared_ptr<CompressObject> compressLockFor(int Fd);
   // Create-on-write open semantics (default on): writable proxy opens add
   // O_CREAT so a fresh checkpoint write creates its file, removing the ENOENT
   // retry storm that deadlocked concurrent fresh opens. Set

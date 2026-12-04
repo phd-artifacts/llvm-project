@@ -206,9 +206,12 @@ void MppBackend::reportPhase0Stats() const {
                       std::memory_order_relaxed)));
 
   if (shouldReportStats())
-    io_report("Owner bind stats: writer_binds=%llu\n",
+    io_report("Owner bind stats: writer_binds=%llu reader_binds=%llu\n",
               static_cast<unsigned long long>(
                   counters.owner_writer_bind_count.load(
+                      std::memory_order_relaxed)),
+              static_cast<unsigned long long>(
+                  counters.owner_reader_bind_count.load(
                       std::memory_order_relaxed)));
 
   io_report("Two-phase stats: pread_requests=%llu remote_pread_events=%llu "

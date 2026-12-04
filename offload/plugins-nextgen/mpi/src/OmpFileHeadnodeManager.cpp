@@ -783,15 +783,39 @@ void OmpFileHeadnodeManager::planWriterBindUnlocked(
   GlobalFileEntry &Entry = It->second;
   Plan.RemoteHandle = static_cast<int32_t>(Entry.GlobalFileId & 0x7fffffffU);
   const int From = Entry.PreferredAggregatorRank;
-  const bool Moves = Entry.LiveOpens == 1 && !Entry.OwnerFixed &&
-                     From == Request.AggregatorRank &&
-                     isWorkerRankUnlocked(Request.ClientRank) &&
-                     Request.ClientRank != From;
+  const bool FirstRead =
+      (Request.Flags & ompfile::OMPFILE_IO_REQUEST_BIND_FIRST_READ) != 0;
+  const bool Eligible = Entry.LiveOpens == 1 && !Entry.OwnerFixed &&
+                        (!FirstRead || Entry.OpenRequests == 1) &&
+                        From == Request.AggregatorRank &&
+                        isWorkerRankUnlocked(Request.ClientRank);
+  int To = Request.ClientRank;
+  if (FirstRead && Eligible) {
+    // A first-read bind happens only on the path's first OPEN ever, so a
+    // file the graph only reads is placed once and a later reader never
+    // pulls it away from the page cache its owner has warmed. The first
+    // reader keeps it unless it already holds more such paths than the
+    // least-holding worker plus one; then that worker takes it. The first
+    // run of a recorded graph executes on one device (HEFT has not placed
+    // it yet), so binding every input to its literal first reader would
+    // put them all on that device.
+    uint64_t Min = std::numeric_limits<uint64_t>::max();
+    for (int R = 0; R < WorkerCount; ++R)
+      Min = std::min(Min, ReadBoundPaths[R]);
+    if (ReadBoundPaths[To] > Min + 1)
+      for (int R = 0; R < WorkerCount; ++R)
+        if (ReadBoundPaths[R] == Min) {
+          To = R;
+          break;
+        }
+    ++ReadBoundPaths[To];
+  }
+  const bool Moves = Eligible && To != From;
   if (Moves) {
-    Entry.PreferredAggregatorRank = Request.ClientRank;
-    registerPathAffinityUnlocked(Entry.PathKey, Request.ClientRank);
-    addOpenHandleUnlocked(Request.ClientRank);
-    Plan.AggregatorRank = Request.ClientRank;
+    Entry.PreferredAggregatorRank = To;
+    registerPathAffinityUnlocked(Entry.PathKey, To);
+    addOpenHandleUnlocked(To);
+    Plan.AggregatorRank = To;
     Plan.PlanFlags |= OMPFILE_BATCH_PLAN_WRITER_BOUND;
   } else {
     Plan.AggregatorRank = From;
@@ -799,12 +823,13 @@ void OmpFileHeadnodeManager::planWriterBindUnlocked(
   if (SchedTraceEnabled)
     fprintf(stderr,
             "[ompfile-mpp][sched] writer-bind path_key=%llu from=%d to=%d "
-            "moved=%d open_requests=%llu live_opens=%llu owner_fixed=%d\n",
-            static_cast<unsigned long long>(Entry.PathKey), From,
-            Request.ClientRank, static_cast<int>(Moves),
+            "moved=%d open_requests=%llu live_opens=%llu owner_fixed=%d "
+            "first_read=%d\n",
+            static_cast<unsigned long long>(Entry.PathKey), From, To,
+            static_cast<int>(Moves),
             static_cast<unsigned long long>(Entry.OpenRequests),
             static_cast<unsigned long long>(Entry.LiveOpens),
-            static_cast<int>(Entry.OwnerFixed));
+            static_cast<int>(Entry.OwnerFixed), static_cast<int>(FirstRead));
 }
 
 OmpFileIOPlan OmpFileHeadnodeManager::planRequest(const OmpFileIORequest &Request,

@@ -36,6 +36,10 @@ ompfile code sits in files of its own beside each (Oct 2026 layout):
   (`src/ProxyOmpFile.h`, the member `ProxyDevice::OmpFile`), defined in
   `ProxyOmpFileConfig.cpp` (config, topology, init/teardown, trace),
   `ProxyOmpFileStage.cpp` (staging, local coherence, source I/O),
+  `ProxyOmpFileCompress.cpp` (`LIBOMPFILE_OPT_COMPRESS_LEVEL`: zstd via
+  `dlopen`, the stored-frame header, `sourcePread`/`sourcePwrite` and the
+  per-inode `CompressObject` lock and punched-tail flag, and the chunked
+  multi-frame codec under `LIBOMPFILE_OPT_COMPRESS_THREADS`),
   `ProxyOmpFileServer.cpp` (event handlers, open cache, tracked fds,
   headnode plans, `createFileIoEvent`), `ProxyOmpFileStats.cpp` (the
   `OMPFile stats`, `OMPFile writeback stats` and `proxy_event_stats` lines),
@@ -262,13 +266,19 @@ ompfile code sits in files of its own beside each (Oct 2026 layout):
   a handle's first I/O, libompfile on a proxy sends an OPEN with
   `OMPFILE_IO_REQUEST_BIND_WRITER` (`AggregatorRank` = owner now, `ClientRank`
   = the writer), handled by `planWriterBindUnlocked` before the tie-breaker
-  pick, so it never steps the tie-breaker. The owner moves only while the path
-  has been opened exactly once (`GlobalFileEntry::OpenRequests == 1`), was not
-  fixed by the test hook (`OwnerFixed`) and is the owner the client names; the
-  move adds a live handle on the writer, and the client gives the old one back
-  with a release-only CLOSE after reopening there (and moves it back if the
-  reopen fails). Origin clients never ask, so `sequential-open-spread` is
-  untouched.
+  pick, so it never steps the tie-breaker. The owner moves only while the
+  handle is the path's one live open (`GlobalFileEntry::LiveOpens == 1`), was
+  not fixed by the test hook (`OwnerFixed`) and is the owner the client names;
+  the move adds a live handle on the writer, and the client gives the old one
+  back with a release-only CLOSE after reopening there (and moves it back if
+  the reopen fails). A first read sends the same request with
+  `OMPFILE_IO_REQUEST_BIND_FIRST_READ` added (`LIBOMPFILE_OPT_READER_BIND`,
+  once per path per proxy, also from the owner itself), and then the owner
+  moves only on the path's first OPEN ever (`OpenRequests == 1`), to the
+  reader unless the reader holds more first-read-bound paths
+  (`ReadBoundPaths`) than the least-holding worker plus one, which then takes
+  it; the client reopens on whichever worker the plan names. Origin clients
+  never ask, so `sequential-open-spread` is untouched.
 - `LIBOMPFILE_DEBUG_TRACE=1` on the headnode prints one
   `[ompfile-mpp][sched] open-handles op=open|close rank=<r> open_handles=<n>`
   line per live-handle change.

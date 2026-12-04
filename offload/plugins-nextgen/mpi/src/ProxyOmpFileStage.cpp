@@ -1354,7 +1354,12 @@ bool ProxyOmpFile::preadWithOptionalStage(int Fd, int64_t Offset, void *Buffer,
 
   uint64_t Bytes = 0;
   uint64_t PreadUs = 0;
-  if (!preadFully(ReadFd, Offset, Buffer, Size, &Bytes, &PreadUs, ErrnoOut))
+  // The source fd goes through sourcePread, which decompresses an object
+  // written under LIBOMPFILE_OPT_COMPRESS_LEVEL (a stage fd never is).
+  if (!(ReadFd == Fd ? sourcePread(ReadFd, Offset, Buffer, Size, &Bytes,
+                                   &PreadUs, ErrnoOut)
+                     : preadFully(ReadFd, Offset, Buffer, Size, &Bytes,
+                                  &PreadUs, ErrnoOut)))
     return false;
 
   if (BytesReadOut)
@@ -1673,10 +1678,71 @@ bool ProxyOmpFile::pwriteFully(int Fd, int64_t Offset, const void *Buffer,
   return true;
 }
 
+void ProxyOmpFile::touchEmulatedCache(int Fd, int64_t Offset, uint64_t Size,
+                                      bool AfterWrite) {
+  struct stat St;
+  if (::fstat(Fd, &St) != 0)
+    return;
+  const uint64_t Limit =
+      static_cast<uint64_t>(OmpFileCacheLimitMb.get()) << 20;
+  const int64_t Off = Offset < 0 ? 0 : Offset;
+  const auto Key = std::make_tuple(St.st_dev, St.st_ino, Off, Size);
+  const auto Inode = std::make_pair(St.st_dev, St.st_ino);
+  EmulatedCache &C = EmuCache;
+  std::lock_guard<std::mutex> Lock(C.Mutex);
+  const auto It = C.Index.find(Key);
+  if (It != C.Index.end()) {
+    C.Lru.splice(C.Lru.begin(), C.Lru, It->second);
+    ++C.Hits;
+    return;
+  }
+  ++C.Misses;
+  if (!AfterWrite) // not resident: the read must go to the device
+    (void)::posix_fadvise(Fd, static_cast<off_t>(Off),
+                          static_cast<off_t>(Size), POSIX_FADV_DONTNEED);
+  auto FdIt = C.Fds.find(Inode);
+  if (FdIt == C.Fds.end()) {
+    const int Dup = ::fcntl(Fd, F_DUPFD_CLOEXEC, 0);
+    if (Dup < 0)
+      return;
+    FdIt = C.Fds.emplace(Inode, std::make_pair(Dup, uint64_t{0})).first;
+  }
+  ++FdIt->second.second;
+  C.Lru.push_front({St.st_dev, St.st_ino, Off, Size});
+  C.Index.emplace(Key, C.Lru.begin());
+  C.Bytes += Size;
+  while (C.Bytes > Limit && C.Lru.size() > 1) {
+    const EmulatedCache::Range R = C.Lru.back();
+    C.Lru.pop_back();
+    C.Index.erase(std::make_tuple(R.Dev, R.Ino, R.Offset, R.Size));
+    C.Bytes -= R.Size;
+    ++C.Evictions;
+    const auto E = C.Fds.find(std::make_pair(R.Dev, R.Ino));
+    if (E == C.Fds.end())
+      continue;
+#if defined(__linux__)
+    (void)::sync_file_range(E->second.first, static_cast<off64_t>(R.Offset),
+                            static_cast<off64_t>(R.Size),
+                            SYNC_FILE_RANGE_WRITE);
+#endif
+    (void)::posix_fadvise(E->second.first, static_cast<off_t>(R.Offset),
+                          static_cast<off_t>(R.Size), POSIX_FADV_DONTNEED);
+    if (--E->second.second == 0) {
+      ::close(E->second.first);
+      C.Fds.erase(E);
+    }
+  }
+}
+
 void ProxyOmpFile::dropPageCache(int Fd, int64_t Offset, uint64_t Size,
                                  bool AfterWrite) {
-  if (!OmpFileColdCache || Fd < 0 || Size == 0)
+  if (Fd < 0 || Size == 0)
     return;
+  if (!OmpFileColdCache) {
+    if (OmpFileCacheLimitMb.get() > 0)
+      touchEmulatedCache(Fd, Offset, Size, AfterWrite);
+    return;
+  }
 #if defined(__linux__)
   // Start writeback without waiting, so the write keeps its own cost.
   if (AfterWrite)
@@ -1727,8 +1793,8 @@ bool ProxyOmpFile::pwriteWithOptionalStage(int Fd, int64_t Offset,
     uint64_t SourceBytesWritten = 0;
     uint64_t SourceWriteUs = 0;
     const bool SourceWriteOk =
-        pwriteFully(Fd, Offset, Buffer, Size, &SourceBytesWritten,
-                    &SourceWriteUs, ErrnoOut);
+        sourcePwrite(Fd, Offset, Buffer, Size, &SourceBytesWritten,
+                     &SourceWriteUs, ErrnoOut);
     // Recorded before the failure branch: a partial write still consumed
     // device time, and dropping it would bias the fitted constant downward
     // exactly on the runs that went wrong.

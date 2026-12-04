@@ -83,7 +83,7 @@ int MppBackend::openWithPlan(const char *filename,
 }
 
 int MppBackend::rebindRemoteOwner(int file_id, const char *filename,
-                                  int new_rank) {
+                                  int new_rank, bool first_read) {
   if (settings.strict_mpp_init_failed)
     return failStrictMpp("rebind");
   int new_handle = -1;
@@ -128,8 +128,11 @@ int MppBackend::rebindRemoteOwner(int file_id, const char *filename,
     io_log("Writer bind: close of the old handle %d for file %d failed "
            "errno=%d\n",
            old_handle, file_id, errno);
-  counters.owner_writer_bind_count.fetch_add(1, std::memory_order_relaxed);
-  io_log("Writer bind: file %d (%s) now owned by rank %d\n", file_id,
+  (first_read ? counters.owner_reader_bind_count
+              : counters.owner_writer_bind_count)
+      .fetch_add(1, std::memory_order_relaxed);
+  io_log("%s bind: file %d (%s) now owned by rank %d\n",
+         first_read ? "Reader" : "Writer", file_id,
          filename ? filename : "(null)", new_rank);
   return 0;
 }

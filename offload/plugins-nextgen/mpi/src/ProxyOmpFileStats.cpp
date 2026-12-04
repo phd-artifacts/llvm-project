@@ -390,4 +390,42 @@ void ProxyOmpFile::reportOmpFileStats(const char *Scope) {
           static_cast<unsigned long long>(StagedWriteBytes),
           static_cast<unsigned long long>(StagingWriteBypass),
           static_cast<unsigned long long>(StageWriteFailures));
+
+  if (!OmpFileColdCache && OmpFileCacheLimitMb.get() > 0) {
+    const std::lock_guard<std::mutex> Lock(EmuCache.Mutex);
+    fprintf(stderr,
+            "MPIProxyDevice --> OMPFile emulated-cache stats [%s] rank=%d "
+            "limit_mb=%d hits=%llu misses=%llu evictions=%llu "
+            "resident_bytes=%llu ranges=%zu\n",
+            Scope ? Scope : "unknown", EventSystem.LocalRank,
+            (int)OmpFileCacheLimitMb.get(),
+            static_cast<unsigned long long>(EmuCache.Hits),
+            static_cast<unsigned long long>(EmuCache.Misses),
+            static_cast<unsigned long long>(EmuCache.Evictions),
+            static_cast<unsigned long long>(EmuCache.Bytes),
+            EmuCache.Lru.size());
+  }
+
+  if (OmpFileCompressActive)
+    fprintf(stderr,
+            "MPIProxyDevice --> OMPFile compress stats [%s] rank=%d "
+            "level=%lld writes=%llu raw_bytes=%llu stored_bytes=%llu "
+            "skipped=%llu expansions=%llu compress_us=%llu reads=%llu "
+            "read_stored_bytes=%llu decompress_us=%llu punches=%llu\n",
+            Scope ? Scope : "unknown", EventSystem.LocalRank,
+            static_cast<long long>(OmpFileCompressLevel.get()),
+            static_cast<unsigned long long>(OmpFileStatsCompressWrites.load()),
+            static_cast<unsigned long long>(
+                OmpFileStatsCompressRawBytes.load()),
+            static_cast<unsigned long long>(
+                OmpFileStatsCompressStoredBytes.load()),
+            static_cast<unsigned long long>(OmpFileStatsCompressSkipped.load()),
+            static_cast<unsigned long long>(
+                OmpFileStatsCompressExpansions.load()),
+            static_cast<unsigned long long>(OmpFileStatsCompressUs.load()),
+            static_cast<unsigned long long>(OmpFileStatsDecompressReads.load()),
+            static_cast<unsigned long long>(
+                OmpFileStatsDecompressStoredBytes.load()),
+            static_cast<unsigned long long>(OmpFileStatsDecompressUs.load()),
+            static_cast<unsigned long long>(OmpFileStatsCompressPunches.load()));
 }

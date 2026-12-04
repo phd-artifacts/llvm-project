@@ -594,6 +594,10 @@ ProxyOmpFile::ProxyOmpFile(EventSystemTy &ES)
       OmpFileOpenCacheKeepOpen("LIBOMPFILE_OPT_OPEN_CACHE_KEEP_OPEN", true),
       OmpFileOptStats("LIBOMPFILE_OPT_STATS", false),
       OmpFileColdCache("LIBOMPFILE_OPT_COLD_CACHE", false),
+      OmpFileCacheLimitMb("LIBOMPFILE_OPT_CACHE_LIMIT_MB", 0),
+      OmpFileCompressLevel("LIBOMPFILE_OPT_COMPRESS_LEVEL", 0),
+      OmpFileCompressMinBytes("LIBOMPFILE_OPT_COMPRESS_MIN_BYTES", 4096),
+      OmpFileCompressThreads("LIBOMPFILE_OPT_COMPRESS_THREADS", 1),
       OmpFileOpenCreateOnWrite("LIBOMPFILE_OPEN_CREATE_ON_WRITE", true),
       OmpFileForceBlockingPwrite("LIBOMPFILE_MPP_FORCE_BLOCKING_PWRITE",
                                  false),
@@ -686,6 +690,11 @@ void ProxyOmpFile::initialize() {
   if (OmpFileColdCache)
     fprintf(stderr, "MPIProxyDevice --> OMPFile cold-cache rank=%d enabled=1\n",
             EventSystem.LocalRank);
+  else if (OmpFileCacheLimitMb.get() > 0)
+    fprintf(stderr,
+            "MPIProxyDevice --> OMPFile emulated-cache rank=%d limit_mb=%d\n",
+            EventSystem.LocalRank, (int)OmpFileCacheLimitMb.get());
+  initCompression();
   if (OmpFileOptStats || OmpFileOpenCacheEnable ||
       OmpFileStageMode != "off" || !OmpFileTopologyFile.empty()) {
     fprintf(stderr,

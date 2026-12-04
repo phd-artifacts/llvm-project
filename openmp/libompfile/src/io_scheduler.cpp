@@ -14,6 +14,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -47,7 +48,8 @@ public:
                                   shouldPreferBatchReadPlanner(config)),
         per_op_scheduling_skipped(config.LocalDisjointExpress ||
                                   (config.SchedOncePerHandle.Value &&
-                                   config.Shared.stageOff())) {
+                                   config.Shared.stageOff())),
+        reader_bind(config.ReaderBind.Value) {
     if (!mpp_remote_only_enabled) {
       io_log("HEADNODE scheduler requested but a removed libompfile mode was "
              "requested (see the 'libompfile init failed' line); all "
@@ -234,6 +236,11 @@ private:
   // stage off.
   const bool two_phase_batch_preferred = false;
   const bool per_op_scheduling_skipped = false;
+  // LIBOMPFILE_OPT_READER_BIND: a first read binds a never-opened path.
+  const bool reader_bind = true;
+  // Path keys whose first-read bind this client already asked for (guarded
+  // by tracked_file_mutex).
+  std::unordered_set<uint64_t> read_bind_asked;
   std::atomic<uint64_t> request_id{1};
   std::atomic<bool> strict_failure_logged{false};
   std::mutex tracked_file_mutex;
@@ -340,8 +347,12 @@ private:
   // Runs before every I/O on a handle and acts on the first. A first write
   // from a proxy asks the headnode to move a new file's owner to this rank
   // (OMPFILE_IO_REQUEST_BIND_WRITER), so a file is owned where the scheduler
-  // put the task that writes it; a first read, an origin client, or a fixed
-  // owner change nothing. False only when a bind left the handle unusable.
+  // put the task that writes it. A first read asks the same with
+  // OMPFILE_IO_REQUEST_BIND_FIRST_READ (LIBOMPFILE_OPT_READER_BIND), which
+  // the headnode honours only on the path's first open ever, so an input the
+  // graph never writes is owned where its first reader ran instead of where
+  // the OPEN's least-loaded pick put it. An origin client or a fixed owner
+  // changes nothing. False only when a bind left the handle unusable.
   bool beforeFirstIo(int file_handle, bool is_write) {
     {
       const std::lock_guard<std::mutex> lock(tracked_file_mutex);
@@ -353,6 +364,10 @@ private:
     std::string path;
     int owner = -1;
     bool fixed = false;
+    // The headnode binds a read only on the path's first open ever, so ask
+    // once per path: a replay reopens every file and must not pay a round
+    // trip per handle for a bind that can no longer move anything.
+    bool ask_read = false;
     {
       const std::lock_guard<std::mutex> lock(tracked_file_mutex);
       auto it = tracked_file_map.find(file_handle);
@@ -361,12 +376,17 @@ private:
       path = it->second.Path;
       owner = it->second.PlannedRank;
       fixed = it->second.OwnerFixed;
+      if (!is_write && reader_bind)
+        ask_read = it->second.PathKey == 0 ||
+                   read_bind_asked.insert(it->second.PathKey).second;
     }
     bool ok = true;
-    if (is_write && mpp_sched_active && !origin_client && !fixed &&
-        owner >= 0 && client_rank >= 0 && owner != client_rank &&
-        !path.empty())
-      ok = bindWriter(file_handle, path, owner);
+    // A first read asks even from the owner itself: the headnode balances
+    // read-bound paths across workers and may place this one elsewhere.
+    if ((is_write || ask_read) && mpp_sched_active && !origin_client &&
+        !fixed && owner >= 0 && client_rank >= 0 &&
+        (!is_write || owner != client_rank) && !path.empty())
+      ok = bindWriter(file_handle, path, owner, /*first_read=*/!is_write);
     {
       const std::lock_guard<std::mutex> lock(tracked_file_mutex);
       auto it = tracked_file_map.find(file_handle);
@@ -376,39 +396,49 @@ private:
     return ok;
   }
 
+  // A writer bind succeeds only to to_rank; a first-read bind may name
+  // another worker (the headnode balances them), returned in plan.
   bool requestBind(const std::string &path, int from_rank, int to_rank,
-                   ompfile::OmpFileIOPlan &plan) {
+                   ompfile::OmpFileIOPlan &plan, bool first_read = false) {
     ompfile::OmpFileIORequest req{};
     req.RequestId = request_id.fetch_add(1, std::memory_order_relaxed);
     req.Op = ompfile::OmpFileIOOp::OPEN;
-    req.Flags = ompfile::OMPFILE_IO_REQUEST_BIND_WRITER;
+    req.Flags = ompfile::OMPFILE_IO_REQUEST_BIND_WRITER |
+                (first_read ? ompfile::OMPFILE_IO_REQUEST_BIND_FIRST_READ : 0);
     req.ClientRank = to_rank;
     req.AggregatorRank = from_rank;
     req.PathSize = static_cast<uint32_t>(path.size() + 1);
     return schedRequest(req, path.c_str(), &plan) &&
            (plan.PlanFlags & ompfile::OMPFILE_BATCH_PLAN_WRITER_BOUND) != 0 &&
-           plan.AggregatorRank == to_rank;
+           plan.AggregatorRank >= 0 && plan.AggregatorRank != from_rank &&
+           (first_read || plan.AggregatorRank == to_rank);
   }
 
-  bool bindWriter(int file_handle, const std::string &path, int owner) {
+  bool bindWriter(int file_handle, const std::string &path, int owner,
+                  bool first_read = false) {
     ompfile::OmpFileIOPlan plan{};
     const int saved_errno = errno;
-    if (!requestBind(path, owner, client_rank, plan)) {
-      // Not moved (shared path, or no headnode answer): keep the owner.
+    if (!requestBind(path, owner, client_rank, plan, first_read)) {
+      // Not moved (shared path, already opened before, or no headnode
+      // answer): keep the owner.
       errno = saved_errno;
       return true;
     }
-    if (backend.rebindRemoteOwner(file_handle, path.c_str(), client_rank) !=
-        0) {
+    // The new owner: this rank for a writer bind, the headnode's pick for a
+    // first-read bind.
+    const int to = plan.AggregatorRank;
+    if (backend.rebindRemoteOwner(file_handle, path.c_str(), to,
+                                  first_read) != 0) {
       // The headnode moved the owner but the handle did not; move it back.
       ompfile::OmpFileIOPlan back{};
-      if (requestBind(path, client_rank, owner, back)) {
-        (void)scheduleClose(/*file_handle=*/-1, client_rank);
+      if (requestBind(path, to, owner, back)) {
+        (void)scheduleClose(/*file_handle=*/-1, to);
         errno = saved_errno;
         return true;
       }
-      io_log("Writer bind of %s could not be undone; failing the write.\n",
-             path.c_str());
+      io_log("%s bind of %s could not be undone; failing the %s.\n",
+             first_read ? "Reader" : "Writer", path.c_str(),
+             first_read ? "read" : "write");
       errno = EIO;
       return false;
     }
@@ -419,11 +449,12 @@ private:
       const std::lock_guard<std::mutex> lock(tracked_file_mutex);
       auto it = tracked_file_map.find(file_handle);
       if (it != tracked_file_map.end())
-        it->second.PlannedRank = client_rank;
+        it->second.PlannedRank = to;
     }
     errno = saved_errno;
     return true;
   }
+
 
   bool getTrackedPath(int file_handle, std::string &path_out,
                       uint64_t &path_key_out) {
