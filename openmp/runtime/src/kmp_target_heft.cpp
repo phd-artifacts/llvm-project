@@ -84,12 +84,45 @@ HEFTContext::HEFTContext(kmp_tdg_info *tdg)
     IoTuneMargin = std::stod(EnvStr);
   if (char *EnvStr = std::getenv("OMPCLUSTER_HEFT_KEEP_BEST"))
     KeepBest = std::max(0, std::atoi(EnvStr));
+  if (char *EnvStr = std::getenv("OMPCLUSTER_HEFT_CHAIN_AUTO_SLACK"))
+    ChainAutoSlack = std::max(0.0, std::stod(EnvStr));
+  if (char *EnvStr = std::getenv("OMPCLUSTER_HEFT_CHAIN_AUTO_TRIALS"))
+    ChainAutoTrials = std::max(1, std::atoi(EnvStr));
+  if (char *EnvStr = std::getenv("OMPCLUSTER_HEFT_CHAIN_AUTO_WARMUP"))
+    ChainAutoWarmup = std::max(0, std::atoi(EnvStr));
+  if (char *EnvStr = std::getenv("OMPCLUSTER_HEFT_CHAIN_AUTO_STOP"))
+    ChainAutoStop = std::max(0.0, std::stod(EnvStr));
+  if (char *EnvStr = std::getenv("OMPCLUSTER_HEFT_CHAIN_SLACK")) {
+    if (std::string(EnvStr) == "auto")
+      ChainAuto = true;
+    else
+      ChainSlack = std::max(0.0, std::stod(EnvStr));
+  }
+  if (char *EnvStr = std::getenv("OMPCLUSTER_HEFT_CHAIN_SCOPE"))
+    ChainGraphOnly = std::string(EnvStr) == "graph";
+  // Under the graph scope, spread heads make a large slack safe on
+  // pipelines, and the trials reject it on fan-in graphs, so auto
+  // trials 0 against 100 unless the user sets the candidate.
+  if (ChainGraphOnly && !std::getenv("OMPCLUSTER_HEFT_CHAIN_AUTO_SLACK"))
+    ChainAutoSlack = 100.0;
+  if (char *EnvStr = std::getenv("OMPCLUSTER_HEFT_KEEP_PATIENCE"))
+    KeepPatience = std::max(0, std::atoi(EnvStr));
+  if (char *EnvStr = std::getenv("OMPCLUSTER_HEFT_KEEP_MARGIN"))
+    KeepMargin = std::max(0.0, std::stod(EnvStr));
   if (char *EnvStr = std::getenv("OMPCLUSTER_HEFT_IO_PREFETCH_PRICING"))
     IoPrefetchPricing = std::atoi(EnvStr) != 0;
   if (char *EnvStr = std::getenv("OMPCLUSTER_HEFT_IO_COST_MODEL"))
     IoLatencyModel = std::string(EnvStr) != "rate";
   if (char *EnvStr = std::getenv("OMPCLUSTER_HEFT_IO_LATENCY_US"))
     IoLatencyUsEnv = std::stod(EnvStr);
+  // The proxies' emulated cache size is the model's default, so one knob
+  // sets both sides of a cold-cache measurement.
+  if (char *EnvStr = std::getenv("OMPCLUSTER_HEFT_IO_CACHE_MB"))
+    IoCacheBytes = std::max(0.0, std::stod(EnvStr)) * (1 << 20);
+  else if (char *EnvStr = std::getenv("LIBOMPFILE_OPT_CACHE_LIMIT_MB"))
+    IoCacheBytes = std::max(0.0, std::stod(EnvStr)) * (1 << 20);
+  if (char *EnvStr = std::getenv("OMPCLUSTER_HEFT_IO_COLD_RATIO"))
+    IoColdRatio = std::max(1.0, std::stod(EnvStr));
 
   buildDeviceTypeMap();
 }
@@ -192,6 +225,76 @@ double HEFTContext::computeEFT(TaskPtr Task, DeviceId Device) {
   return EFT[Task][Device];
 }
 
+void HEFTContext::tuneChainSlack(kmp_int64 LastSpanUs) {
+  if (!ChainAuto || tdg == nullptr)
+    return;
+  ChainTrial &T = ChainTrials[tdg->tdg_id];
+  const kmp_int32 N = ChainAutoTrials;
+  if (T.Chosen < 0 && T.Warm < ChainAutoWarmup) {
+    ++T.Warm; // the span this placement earns is not scored
+    T.Last = -2;
+    ChainSlack = 0.0;
+    fprintf(stderr,
+            "[heft-io] chain-auto tdg=%d last_span_us=%lld warmup=%d/%d "
+            "trials0=0 trials1=0 med0_us=-1 med1_us=-1 chosen=-1 "
+            "slack=0.00\n",
+            tdg->tdg_id, static_cast<long long>(LastSpanUs), T.Warm,
+            ChainAutoWarmup);
+    fflush(stderr);
+    return;
+  }
+  // The recording run is not a HEFT placement, so Last is still -1 there.
+  if (T.Chosen < 0 && T.Last >= 0 && LastSpanUs > 0 &&
+      static_cast<kmp_int32>(T.Spans[T.Last].size()) < N)
+    T.Spans[T.Last].push_back(static_cast<double>(LastSpanUs));
+  if (T.Chosen < 0 && ChainAutoStop > 0.0 && !T.Spans[0].empty() &&
+      !T.Spans[1].empty()) {
+    const double Max0 =
+        *std::max_element(T.Spans[0].begin(), T.Spans[0].end());
+    const double Min1 =
+        *std::min_element(T.Spans[1].begin(), T.Spans[1].end());
+    if (Min1 > (1.0 + ChainAutoStop) * Max0) {
+      T.Chosen = 0;
+      fprintf(stderr,
+              "[heft-io] chain-auto-stop tdg=%d kept=0 min1_us=%.0f "
+              "max0_us=%.0f stop=%.2f trials0=%zu trials1=%zu\n",
+              tdg->tdg_id, Min1, Max0, ChainAutoStop, T.Spans[0].size(),
+              T.Spans[1].size());
+      fflush(stderr);
+    }
+  }
+  auto Median = [](std::vector<double> V) {
+    std::sort(V.begin(), V.end());
+    const size_t M = V.size() / 2;
+    return V.size() % 2 ? V[M] : 0.5 * (V[M - 1] + V[M]);
+  };
+  double Med[2] = {-1.0, -1.0};
+  if (T.Chosen < 0 && static_cast<kmp_int32>(T.Spans[0].size()) >= N &&
+      static_cast<kmp_int32>(T.Spans[1].size()) >= N) {
+    Med[0] = Median(T.Spans[0]);
+    Med[1] = Median(T.Spans[1]);
+    T.Chosen = Med[1] < Med[0] ? 1 : 0;
+  }
+  kmp_int32 Next = T.Chosen;
+  if (Next < 0) {
+    const size_t K = T.Spans[0].size() + T.Spans[1].size();
+    Next = static_cast<kmp_int32>(((K + 1) >> 1) & 1); // 0, 1, 1, 0, 0, 1
+    if (static_cast<kmp_int32>(T.Spans[Next].size()) >= N)
+      Next = 1 - Next;
+  }
+  T.Last = Next;
+  ChainSlack = Next == 1 ? ChainAutoSlack : 0.0;
+  {
+    fprintf(stderr,
+            "[heft-io] chain-auto tdg=%d last_span_us=%lld trials0=%zu "
+            "trials1=%zu med0_us=%.0f med1_us=%.0f chosen=%d slack=%.2f\n",
+            tdg->tdg_id, static_cast<long long>(LastSpanUs),
+            T.Spans[0].size(), T.Spans[1].size(), Med[0], Med[1], T.Chosen,
+            ChainSlack);
+    fflush(stderr);
+  }
+}
+
 void HEFTContext::tuneIoFloor(kmp_int64 LastSpanUs) {
   if (!IoEnabled || !IoTune || tdg == nullptr)
     return;
@@ -255,22 +358,34 @@ void HEFTContext::scorePlacement(kmp_int64 LastSpanUs) {
     return;
   KeptPlacement &K = Kept[tdg->tdg_id];
   const double Span = static_cast<double>(LastSpanUs);
-  // Last is empty after the recording run, which HEFT did not place.
-  if (!K.Frozen && !K.Last.empty() && Span > 0.0) {
+  // Last is empty after the recording run, which HEFT did not place. Under
+  // OMPCLUSTER_HEFT_CHAIN_SLACK=auto, a placement made before auto held a
+  // slack is a warm-up or trial one; freezing it fixes a slack the trials
+  // may reject. This runs before tuneChainSlack, so Chosen still says
+  // whether the scored placement was made with a held slack.
+  const auto Trial = ChainTrials.find(tdg->tdg_id);
+  const bool Trialling =
+      ChainAuto && (Trial == ChainTrials.end() || Trial->second.Chosen < 0);
+  if (!K.Frozen && !K.Last.empty() && Span > 0.0 && !Trialling) {
     ++K.Scored;
+    // A new best within the margin still replaces the kept placement, but
+    // only a clear improvement resets the patience count.
+    const bool Clear =
+        K.BestSpan < 0.0 || Span < K.BestSpan * (1.0 - KeepMargin);
     if (K.BestSpan < 0.0 || Span < K.BestSpan) {
       K.Best = K.Last;
       K.BestSpan = Span;
     }
-    if (K.Scored >= KeepBest)
+    K.Stale = Clear ? 0 : K.Stale + 1;
+    if (K.Scored >= KeepBest && K.Stale >= KeepPatience)
       K.Frozen = true;
   }
   K.Last.clear();
   fprintf(stderr,
           "[heft-io] keep tdg=%d last_span_us=%lld scored=%d best_span_us=%.0f "
-          "frozen=%d tasks=%zu\n",
+          "frozen=%d tasks=%zu stale=%d patience=%d\n",
           tdg->tdg_id, static_cast<long long>(LastSpanUs), K.Scored,
-          K.BestSpan, K.Frozen ? 1 : 0, K.Best.size());
+          K.BestSpan, K.Frozen ? 1 : 0, K.Best.size(), K.Stale, KeepPatience);
   fflush(stderr);
 }
 
@@ -295,12 +410,28 @@ void HEFTContext::notePlacement(kmp_int32 TaskId, const DeviceId &Device) {
 void HEFTContext::loadIoModel() {
   IoRanges.clear();
   IoOwner.clear();
+  IoProduced.clear();
   IoPrefetched.clear();
+  IoOwnedBytes.clear();
+  IoOwnedReadBytes.clear();
+  IoKeyBytes.clear();
+  IoKeyReads.clear();
   IoTasks = IoBytes = IoRemoteBytes = 0;
-  IoCostUs = 0.0;
+  IoCostUs = IoColdUs = 0.0;
   if (!IoEnabled && !IoLog)
     return;
   __kmp_task_io_graph_ranges(tdg, &IoRanges);
+  if (IoCacheBytes > 0.0)
+    for (const auto &Ranges : IoRanges)
+      for (const kmp_task_io_entry_t &E : Ranges) {
+        const double End =
+            static_cast<double>(E.offset >= 0 ? E.offset : 0) +
+            static_cast<double>(std::max(E.extent, E.bytes));
+        double &Size = IoKeyBytes[E.path_key];
+        Size = std::max(Size, End);
+        if (!E.is_write && E.bytes != 0)
+          ++IoKeyReads[E.path_key];
+      }
 
   // Defaults before any measurement: 1 GB/s on the owner, a third of that
   // away from it. A measured rate replaces its default; a single measured
@@ -405,9 +536,13 @@ bool writesBeforeReading(const std::vector<kmp_task_io_entry_t> &Ranges,
 } // namespace
 
 double HEFTContext::computeIoCost(TaskPtr Task, DeviceId Device,
-                                  kmp_uint64 *RemoteBytes) const {
+                                  kmp_uint64 *RemoteBytes,
+                                  double *ColdUs) const {
   if (RemoteBytes != nullptr)
     *RemoteBytes = 0;
+  if (ColdUs != nullptr)
+    *ColdUs = 0.0;
+  double Cold = 0.0;
   // Tasks on the head node do not run on a proxy and own nothing.
   if ((!IoEnabled && RemoteBytes == nullptr) || Device.Rank < 1)
     return 0.0;
@@ -435,10 +570,39 @@ double HEFTContext::computeIoCost(TaskPtr Task, DeviceId Device,
     const bool Prefetch = Remote && Prefetched != IoPrefetched.end() &&
                           Prefetched->second.count(E.path_key) != 0;
     Cost += ioRangeCost(E, Remote && !Prefetch);
+    if (IoCacheBytes > 0.0 && Owner >= 0) {
+      // Disk reads cost the owner the same wherever the reader runs, so the
+      // term only steers placement through ownership: a read pays its
+      // owner's miss share, and a write that makes Dev own a new file pays
+      // the misses the file adds on Dev.
+      const double Extra = IoLocalUsPerByte * (IoColdRatio - 1.0);
+      const bool NewFile = It == IoOwner.end() && Owner == Dev &&
+                           writesBeforeReading(Ranges, E.path_key);
+      if (!E.is_write && !NewFile) {
+        const auto Owned = IoOwnedBytes.find(Owner);
+        Cold += static_cast<double>(E.bytes) * Extra *
+                coldShare(Owned == IoOwnedBytes.end() ? 0.0 : Owned->second);
+      } else if (E.is_write && NewFile) {
+        const auto KB = IoKeyBytes.find(E.path_key);
+        const auto KR = IoKeyReads.find(E.path_key);
+        const double Size = KB == IoKeyBytes.end() ? 0.0 : KB->second;
+        const double Reads = KR == IoKeyReads.end() ? 0.0 : KR->second;
+        const auto Owned = IoOwnedBytes.find(Dev);
+        const auto OwnedReads = IoOwnedReadBytes.find(Dev);
+        const double Before = Owned == IoOwnedBytes.end() ? 0.0 : Owned->second;
+        const double ReadBytes =
+            OwnedReads == IoOwnedReadBytes.end() ? 0.0 : OwnedReads->second;
+        const double After = coldShare(Before + Size);
+        Cold += Extra * (Size * Reads * After +
+                         ReadBytes * (After - coldShare(Before)));
+      }
+    }
     if (Remote && RemoteBytes != nullptr)
       *RemoteBytes += E.bytes;
   }
-  return IoEnabled ? Cost : 0.0;
+  if (ColdUs != nullptr)
+    *ColdUs = IoEnabled ? Cold : 0.0;
+  return IoEnabled ? Cost + Cold : 0.0;
 }
 
 void HEFTContext::noteIoPlacement(TaskPtr Task, DeviceId Device) {
@@ -450,19 +614,23 @@ void HEFTContext::noteIoPlacement(TaskPtr Task, DeviceId Device) {
     return;
   const auto &Ranges = IoRanges[Node];
   kmp_uint64 Remote = 0;
-  const double Cost = computeIoCost(Task, Device, &Remote);
+  double Cold = 0.0;
+  const double Cost = computeIoCost(Task, Device, &Remote, &Cold);
   ++IoTasks;
   IoRemoteBytes += Remote;
   IoCostUs += Cost;
+  IoColdUs += Cold;
   const kmp_int32 Dev = Device.Rank - 1;
   for (const kmp_task_io_entry_t &E : Ranges) {
     IoBytes += E.bytes;
     if (IoOwner.count(E.path_key) != 0)
       continue;
-    if (writesBeforeReading(Ranges, E.path_key))
-      IoOwner[E.path_key] = Dev;
+    if (writesBeforeReading(Ranges, E.path_key)) {
+      addOwnedFile(IoOwner[E.path_key] = Dev, E.path_key);
+      IoProduced.insert(E.path_key);
+    }
     else if (E.owner_rank >= 0)
-      IoOwner[E.path_key] = E.owner_rank;
+      addOwnedFile(IoOwner[E.path_key] = E.owner_rank, E.path_key);
   }
   if (IoLog)
     fprintf(stderr,
@@ -470,21 +638,38 @@ void HEFTContext::noteIoPlacement(TaskPtr Task, DeviceId Device) {
             Dev, Cost, static_cast<unsigned long long>(Remote));
 }
 
+void HEFTContext::addOwnedFile(kmp_int32 Dev, kmp_uint64 Key) {
+  if (IoCacheBytes <= 0.0)
+    return;
+  const auto KB = IoKeyBytes.find(Key);
+  const auto KR = IoKeyReads.find(Key);
+  const double Size = KB == IoKeyBytes.end() ? 0.0 : KB->second;
+  IoOwnedBytes[Dev] += Size;
+  IoOwnedReadBytes[Dev] += Size * (KR == IoKeyReads.end() ? 0 : KR->second);
+}
+
 void HEFTContext::reportIoModel(kmp_int32 TdgId) const {
   if (!IoLog)
     return;
+  double MaxOwned = 0.0;
+  for (const auto &KV : IoOwnedBytes)
+    MaxOwned = std::max(MaxOwned, KV.second);
   fprintf(stderr,
           "[heft-io] summary tdg=%d enabled=%d io_tasks=%llu bytes=%llu "
           "remote_bytes=%llu io_cost_us=%.0f local_us_per_mb=%.1f local_src=%s "
           "remote_us_per_mb=%.1f remote_src=%s latency_us=%.1f model=%s "
-          "prefetch_pricing=%d tie_break=%d tie_moves=%d\n",
+          "prefetch_pricing=%d tie_break=%d tie_moves=%d cache_mb=%.0f "
+          "cold_ratio=%.2f max_owned_mb=%.1f cold_us=%.0f chain_slack=%.2f "
+          "chain_moves=%d chain_scope=%s chain_spreads=%d chain_head_owner=%d\n",
           TdgId, IoEnabled ? 1 : 0, static_cast<unsigned long long>(IoTasks),
           static_cast<unsigned long long>(IoBytes),
           static_cast<unsigned long long>(IoRemoteBytes), IoCostUs,
           IoLocalUsPerByte * (1 << 20), IoLocalSource,
           IoRemoteUsPerByte * (1 << 20), IoRemoteSource, IoLatencyUs,
           IoLatencyModel ? "latency" : "rate", IoPrefetchPricing ? 1 : 0,
-          TieBreak ? 1 : 0, TieMoves);
+          TieBreak ? 1 : 0, TieMoves, IoCacheBytes / (1 << 20), IoColdRatio,
+          MaxOwned / (1 << 20), IoColdUs, ChainSlack, ChainMoves,
+          ChainGraphOnly ? "graph" : "all", ChainSpreads, ChainHeadOwner);
   fflush(stderr);
 }
 
@@ -548,10 +733,121 @@ double HEFTContext::scheduleTaskOnBestRank(TaskPtr Task) {
       ++TieMoves;
   }
 
+  // Chain affinity (OMPCLUSTER_HEFT_CHAIN_SLACK, off by default): EFT moves a
+  // task to whichever device finishes it first, so a pipeline hops devices
+  // whenever another one is a little earlier, and the hop leaves its next
+  // stage waiting on a remote read. Keep the task on the device that owns
+  // most of the bytes it reads when that costs at most Slack times the task's
+  // own length on the EFT winner. With pipelines started round robin by the
+  // tie-break, it builds the placement the static pin writes by hand.
+  if (ChainSlack > 0.0 && std::isfinite(EFTs.at(Best))) {
+    const std::vector<kmp_int32> Owners = majorReadOwners(Task, ChainGraphOnly);
+    auto IsOwner = [&Owners](kmp_int32 Rank) {
+      return std::find(Owners.begin(), Owners.end(), Rank - 1) != Owners.end();
+    };
+    if (Owners.empty() && ChainGraphOnly) {
+      const double BestEft = EFTs.at(Best);
+      const double Limit =
+          BestEft + ChainSlack * std::max(BestEft - EST.at(Task).at(Best), 0.0);
+      // Spread heads to within one of the fewest. Among those devices, an
+      // owner of the head's input file wins, so the head reads locally; the
+      // input's owner is fixed outside the graph, and the I/O price alone
+      // (prefetches price a remote read near a local one) moves heads off
+      // it from one replay to the next. Without an eligible owner, take the
+      // earliest finish.
+      kmp_int32 MinRoots = std::numeric_limits<kmp_int32>::max();
+      for (const auto &[D, V] : EFTs)
+        if (std::isfinite(V) && V <= Limit)
+          MinRoots = std::min(MinRoots, ChainRoots[D.Rank]);
+      const std::vector<kmp_int32> Inputs = majorReadOwners(Task, false);
+      auto IsInputOwner = [&Inputs](kmp_int32 Rank) {
+        return std::find(Inputs.begin(), Inputs.end(), Rank - 1) !=
+               Inputs.end();
+      };
+      DeviceId Pick = Best;
+      kmp_int32 PickRoots = ChainRoots[Best.Rank];
+      double PickEft = PickRoots <= MinRoots + 1
+                           ? BestEft
+                           : std::numeric_limits<double>::infinity();
+      bool PickOwner = std::isfinite(PickEft) && IsInputOwner(Best.Rank);
+      for (const auto &[D, V] : EFTs) {
+        if (!std::isfinite(V) || V > Limit)
+          continue;
+        const kmp_int32 R = ChainRoots[D.Rank];
+        if (R > MinRoots + 1)
+          continue;
+        const bool Own = IsInputOwner(D.Rank);
+        if (PickOwner && !Own)
+          continue;
+        if ((Own && !PickOwner) || V < PickEft ||
+            (V == PickEft && R < PickRoots)) {
+          Pick = D;
+          PickRoots = R;
+          PickEft = V;
+          PickOwner = Own;
+        }
+      }
+      if (!(Pick == Best)) {
+        Best = Pick;
+        ++ChainSpreads;
+      }
+      if (PickOwner && !Inputs.empty())
+        ++ChainHeadOwner;
+      ++ChainRoots[Best.Rank];
+    } else if (!Owners.empty() && !IsOwner(Best.Rank)) {
+      // A fan-in task can read the same number of bytes from several
+      // owners. Stay with whichever of them finishes it first: preferring
+      // the lowest rank sent every such task of a fan-in layer to device 0.
+      const double BestEft = EFTs.at(Best);
+      const double Len = BestEft - EST.at(Task).at(Best);
+      const DeviceId *Stay = nullptr;
+      double StayEft = std::numeric_limits<double>::infinity();
+      for (const auto &[D, V] : EFTs)
+        if (IsOwner(D.Rank) && std::isfinite(V) && V < StayEft) {
+          Stay = &D;
+          StayEft = V;
+        }
+      if (Stay != nullptr &&
+          StayEft - BestEft <= ChainSlack * std::max(Len, 0.0)) {
+        Best = *Stay;
+        ++ChainMoves;
+      }
+    }
+  }
+
   ++PlacedTasks[Best];
   notePlacement(KMP_TASKPTR_TO_TASKID(Task), Best);
   DeviceAvail[Best] = scheduleTask(Task, Best);
   return DeviceAvail[Best];
+}
+
+std::vector<kmp_int32> HEFTContext::majorReadOwners(TaskPtr Task,
+                                                    bool GraphOnly) const {
+  std::vector<kmp_int32> Owners;
+  const kmp_int32 Node = KMP_TASKPTR_TO_TDG_TASKID(Task);
+  if (Node < 0 || static_cast<size_t>(Node) >= IoRanges.size())
+    return Owners;
+  std::unordered_map<kmp_int32, kmp_uint64> Bytes;
+  for (const kmp_task_io_entry_t &E : IoRanges[Node]) {
+    if (E.is_write || E.bytes == 0)
+      continue;
+    if (GraphOnly && IoProduced.count(E.path_key) == 0)
+      continue;
+    const auto It = IoOwner.find(E.path_key);
+    const kmp_int32 Owner = It != IoOwner.end() ? It->second : E.owner_rank;
+    if (Owner >= 0)
+      Bytes[Owner] += E.bytes;
+  }
+  kmp_uint64 Most = 0;
+  for (const auto &[Owner, B] : Bytes)
+    Most = std::max(Most, B);
+  if (Most == 0)
+    return Owners;
+  for (const auto &[Owner, B] : Bytes)
+    if (B == Most)
+      Owners.push_back(Owner);
+  std::sort(Owners.begin(), Owners.end());
+  return Owners;
 }
 
 void HEFTContext::forceScheduleTask(TaskPtr Task, DeviceId Device) {
@@ -595,6 +891,10 @@ void HEFTContext::clear() {
   DeviceAvail.clear();
   PlacedTasks.clear();
   TieMoves = 0;
+  ChainMoves = 0;
+  ChainRoots.clear();
+  ChainSpreads = 0;
+  ChainHeadOwner = 0;
   CommunicationCost.clear();
   AverageComputationCost.clear();
   ComputationCost.clear();
@@ -1917,6 +2217,7 @@ void HEFTScheduler::acquireNewGraphPost() {
     const kmp_int64 LastSpanUs = Tdg != nullptr ? Tdg->last_span_us : 0;
     Ctx.scorePlacement(LastSpanUs);
     Ctx.tuneIoFloor(LastSpanUs);
+    Ctx.tuneChainSlack(LastSpanUs);
   }
   Ctx.loadIoModel();
   dumpTaskGraph();

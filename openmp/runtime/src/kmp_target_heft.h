@@ -211,8 +211,10 @@ public:
   /// Cost of one range on or away from its owner: latency per operation plus
   /// bytes at the local or the remote rate.
   double ioRangeCost(const kmp_task_io_entry_t &E, bool Remote) const;
+  /// \param ColdUs if not null, receives the page-cache term's share.
   double computeIoCost(TaskPtr Task, DeviceId Device,
-                       kmp_uint64 *RemoteBytes = nullptr) const;
+                       kmp_uint64 *RemoteBytes = nullptr,
+                       double *ColdUs = nullptr) const;
 
   /// Record where a scheduled task's files will be owned: a file the task
   /// writes before reading it moves its owner to the writer (libompfile binds
@@ -313,6 +315,69 @@ private:
   /// Placements in the current pass that the tie-break moved off the first
   /// device with the minimum EFT, for the summary line
   kmp_int32 TieMoves = 0;
+  /// Tasks the chain affinity kept on their main input's owner this pass.
+  kmp_int32 ChainMoves = 0;
+  /// OMPCLUSTER_HEFT_CHAIN_SLACK: extra finish time, as a multiple of the
+  /// task's length on the EFT winner, accepted to keep a task on the device
+  /// that owns most of the bytes it reads (0 = off, the default).
+  double ChainSlack = 0.0;
+  /// OMPCLUSTER_HEFT_CHAIN_SCOPE=graph: the chain affinity follows only files
+  /// a task placed in this pass writes. A file the graph only reads (its
+  /// input) has an owner fixed outside the graph, and following it piles the
+  /// pipeline heads onto that one proxy; `all` (the default) follows both.
+  bool ChainGraphOnly = false;
+  /// With the graph scope, a task that reads no file of this pass (a
+  /// pipeline head) has no owner to follow; it goes to the device with the
+  /// fewest such tasks among those within the slack of the EFT winner, so
+  /// the pipelines start spread instead of where EFT noise puts them.
+  std::unordered_map<kmp_int32, kmp_int32> ChainRoots;
+  kmp_int32 ChainSpreads = 0;
+  /// Heads placed on the owner of their input file: among the devices head
+  /// spreading accepts, an owner of the most bytes the head reads wins, so a
+  /// head reads locally whenever the spread allows it.
+  kmp_int32 ChainHeadOwner = 0;
+  /// OMPCLUSTER_HEFT_CHAIN_SLACK=auto: choose, per TDG, between slack 0 and
+  /// ChainAutoSlack (OMPCLUSTER_HEFT_CHAIN_AUTO_SLACK, default 1, or 100
+  /// under OMPCLUSTER_HEFT_CHAIN_SCOPE=graph) from replay
+  /// spans. The first 2 x ChainAutoTrials scored placements alternate the
+  /// two in ABBA order (0, S, S, 0, 0, S, ...), so a span trend over the
+  /// first replays does not favour either; the one with the lower median
+  /// span is then held (OMPCLUSTER_HEFT_CHAIN_AUTO_TRIALS, default 3). One
+  /// slack does not fit every graph: 1 halves the pin gap on pipelines and
+  /// costs 4% on RTM (Nov 2026).
+  bool ChainAuto = false;
+  double ChainAutoSlack = 1.0;
+  kmp_int32 ChainAutoTrials = 3;
+  /// Placements made with slack 0 before the trials start
+  /// (OMPCLUSTER_HEFT_CHAIN_AUTO_WARMUP, default 0). HEFT's estimates move
+  /// over its first replays, and on RTM P8 the trial spans there ranked the
+  /// two slacks opposite to the held replays (Nov 2026).
+  kmp_int32 ChainAutoWarmup = 0;
+  /// Early stop for the trials (OMPCLUSTER_HEFT_CHAIN_AUTO_STOP, a ratio R,
+  /// default 0.25; 0 runs every trial). Once both candidates have a span,
+  /// auto holds slack 0 as soon as the fastest slack-S trial is more than
+  /// (1 + R) times the slowest slack-0 trial. One-sided: a noisy slack-0
+  /// replay cannot make auto hold S early, and a wrong stop only gives up a
+  /// slack-S gain. On OOC Cholesky nb 128 each slack-100 trial ran 1.4x
+  /// (sorgan) to 3.4x (AMD) the slack-0 replays, and the trials were all of
+  /// auto's loss; 0.5 never fired on sorgan, hence 0.25 (Dec 2026).
+  double ChainAutoStop = 0.25;
+  struct ChainTrial {
+    kmp_int32 Warm = 0; // warm-up placements made so far
+    std::vector<double> Spans[2];
+    kmp_int32 Last = -1;   // candidate the last placement used
+    kmp_int32 Chosen = -1; // held candidate once the trials are done
+  };
+  /// Per TDG id; kept across placements (clear() does not touch it).
+  std::unordered_map<kmp_int32, ChainTrial> ChainTrials;
+  /// Score the last replay's span for its slack candidate and set ChainSlack
+  /// for the next placement.
+  void tuneChainSlack(kmp_int64 LastSpanUs);
+  /// The devices (proxy indices) that own most of the bytes a task reads,
+  /// from the owners predicted so far: more than one on a byte tie, none
+  /// when no read has a known owner. Sorted. With GraphOnly, only files a
+  /// task placed in this pass writes count (OMPCLUSTER_HEFT_CHAIN_SCOPE).
+  std::vector<kmp_int32> majorReadOwners(TaskPtr Task, bool GraphOnly) const;
   /// Communication map
   CommunicationMap CommunicationCost;
   /// Average Computation map
@@ -386,10 +451,20 @@ private:
   /// devices idle on cross-device dependencies its per-task costs cannot see,
   /// and the measured span is the only signal that does see them.
   kmp_int32 KeepBest = 0;
+  /// Freeze only after this many scored placements in a row bring no new
+  /// best span by more than KeepMargin (OMPCLUSTER_HEFT_KEEP_PATIENCE,
+  /// default 0: freeze at K). With it, K is the minimum. At P16 on RTM the
+  /// re-planned arm still improves over its first five replays, and a
+  /// freeze at K=4 kept a warm-up placement (Nov 2026).
+  kmp_int32 KeepPatience = 0;
+  /// Relative span improvement that counts as a new best for the patience
+  /// count (OMPCLUSTER_HEFT_KEEP_MARGIN, default 0.01).
+  double KeepMargin = 0.01;
   struct KeptPlacement {
     std::unordered_map<kmp_int32, DeviceId> Last, Best;
     double BestSpan = -1.0;
     kmp_int32 Scored = 0;
+    kmp_int32 Stale = 0; // scored placements since the last new best
     bool Frozen = false;
   };
   /// Per TDG id; kept across placements (clear() does not touch it).
@@ -405,6 +480,34 @@ private:
   std::vector<std::vector<kmp_task_io_entry_t>> IoRanges;
   /// Owner predicted for each file (path key) by the tasks scheduled so far.
   std::unordered_map<kmp_uint64, kmp_int32> IoOwner;
+  /// Files whose IoOwner entry comes from a task placed in this pass.
+  std::unordered_set<kmp_uint64> IoProduced;
+  /// Page-cache term (OMPCLUSTER_HEFT_IO_CACHE_MB, default 0 = off; unset, it
+  /// takes LIBOMPFILE_OPT_CACHE_LIMIT_MB). A proxy serves the files it owns
+  /// from its page cache while their bytes fit in it; past that, a uniform
+  /// share 1 - cache/working_set of the reads goes to disk and costs
+  /// IoColdRatio times the local rate (OMPCLUSTER_HEFT_IO_COLD_RATIO, 1.7 as
+  /// measured on sorgan, Nov 2026). Reads pay the miss share of their owner;
+  /// a writer that makes a device own a new file pays the misses the file
+  /// adds there, on its own reads and on those of the files already owned.
+  double IoCacheBytes = 0.0;
+  double IoColdRatio = 1.7;
+  /// Per device, the bytes of files it owns so far in this pass and those
+  /// bytes weighted by the graph's reads of each file.
+  std::unordered_map<kmp_int32, double> IoOwnedBytes, IoOwnedReadBytes;
+  /// Per file, its extent and the number of read ranges the graph has on it.
+  std::unordered_map<kmp_uint64, double> IoKeyBytes;
+  std::unordered_map<kmp_uint64, kmp_int32> IoKeyReads;
+  /// Predicted cold-read cost of the placement (summary line).
+  double IoColdUs = 0.0;
+  /// Share of an owner's reads that miss its page cache at a working set.
+  double coldShare(double WorkingSet) const {
+    return IoCacheBytes > 0.0 && WorkingSet > IoCacheBytes
+               ? 1.0 - IoCacheBytes / WorkingSet
+               : 0.0;
+  }
+  /// Record that Dev now owns the file Key (working-set bookkeeping).
+  void addOwnedFile(kmp_int32 Dev, kmp_uint64 Key);
   /// Price reads a prefetch task will serve at the local cost
   /// (OMPCLUSTER_HEFT_IO_PREFETCH_PRICING, on by default; it applies only
   /// when OMPCLUSTER_HEFT_IO_TASKS includes prefetch).
