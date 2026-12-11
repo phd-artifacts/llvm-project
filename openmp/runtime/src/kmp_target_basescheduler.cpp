@@ -150,10 +150,35 @@ void BaseScheduler::acquireNewGraph(kmp_tdg_info_t *new_tdg) {
   KG_TRACE(10, ("acquireNewGraph Exit\n"));
 }
 
+/// With OMPCLUSTER_HEFT_IO_LOG set, one line per placement (at the end of
+/// recording and per rescheduled replay): the time the scheduler took
+/// (graph acquisition, placement and the I/O plan) and the span of the run
+/// before it. The first replay's prev_span_us is the recording run's span, so
+/// the lines give both costs a replay window amortizes.
+void BaseScheduler::logPlacementTime(
+    kmp_tdg_info_t *tdg, std::chrono::steady_clock::time_point Start) {
+  static const bool Log = [] {
+    const char *Env = std::getenv("OMPCLUSTER_HEFT_IO_LOG");
+    return Env != nullptr && Env[0] != '\0' && Env[0] != '0';
+  }();
+  if (!Log)
+    return;
+  const long long PlaceUs =
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now() - Start)
+          .count();
+  fprintf(stderr,
+          "[sched] placement tdg=%d iter=%d place_us=%lld prev_span_us=%lld\n",
+          tdg->tdg_id, scheduling_iteration_counter, PlaceUs,
+          static_cast<long long>(tdg->last_span_us));
+  fflush(stderr);
+}
+
 void BaseScheduler::acquireAndScheduleGraph(kmp_tdg_info_t *tdg) {
   // Acquire a new graph and reset the scheduler when we have no task scheduled.
 
   KG_TRACE(10, ("acquireAndScheduleGraph Start\n"));
+  const auto PlaceStart = std::chrono::steady_clock::now();
   isScheduleDone = false;
   acquireNewGraph(tdg);
   assertm(tdg != nullptr, "Task Map should not be null at this point");
@@ -186,6 +211,7 @@ void BaseScheduler::acquireAndScheduleGraph(kmp_tdg_info_t *tdg) {
   // Placement is known: libompfile can plan the graph's file writes.
   __kmp_task_io_plan_graph(tdg);
   isScheduleDone = 1;
+  logPlacementTime(tdg, PlaceStart);
   KG_TRACE(10, ("acquireAndScheduleGraph Exit\n"));
 }
 

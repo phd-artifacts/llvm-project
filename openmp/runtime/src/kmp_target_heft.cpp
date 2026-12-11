@@ -418,8 +418,10 @@ void HEFTContext::loadIoModel() {
   IoKeyReads.clear();
   IoTasks = IoBytes = IoRemoteBytes = 0;
   IoCostUs = IoColdUs = 0.0;
-  if (!IoEnabled && !IoLog)
-    return;
+  // Load the ranges whatever the knobs say: the I/O tasks
+  // (OMPCLUSTER_HEFT_IO_TASKS) and chain affinity read them with the file
+  // term off, and the log must not change what the scheduler sees. Each use
+  // that prices or moves a task checks its own knob.
   __kmp_task_io_graph_ranges(tdg, &IoRanges);
   if (IoCacheBytes > 0.0)
     for (const auto &Ranges : IoRanges)

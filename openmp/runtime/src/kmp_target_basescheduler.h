@@ -15,6 +15,7 @@
 
 #include "kmp.h"
 #include <cassert>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 
@@ -82,6 +83,10 @@ public:
   void acquireAndScheduleGraph(kmp_tdg_info_t *tdg);
   void acquireAndScheduleGraphRR(kmp_tdg_info_t *tdg, kmp_int32 offset);
   void acquireGraphOnly(kmp_tdg_info_t *tdg);
+  /// Prints a graph's placement time and the previous run's span
+  /// (OMPCLUSTER_HEFT_IO_LOG).
+  void logPlacementTime(kmp_tdg_info_t *tdg,
+                        std::chrono::steady_clock::time_point Start);
   kmp_int32 scheduleTask(kmp_int32 task_id);
   kmp_int32 get_scheduleTask(kmp_int32 task_id);
   void pinTask(kmp_int32 task_id, kmp_int32 DeviceId);
