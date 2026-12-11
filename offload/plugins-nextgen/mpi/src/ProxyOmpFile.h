@@ -707,6 +707,11 @@ private:
   struct CompressObject {
     std::mutex M;
     bool TailHole = false;
+    // Header plus frames of the object as this proxy last wrote or read it
+    // compressed, 0 when unknown or raw: a whole-object read asks the
+    // device for this many bytes instead of the logical size, so neither
+    // the punched tail nor stale bytes past the frame are read.
+    uint64_t StoredBytes = 0;
   };
   std::mutex OmpFileCompressLockMutex;
   std::unordered_map<std::pair<dev_t, ino_t>, std::shared_ptr<CompressObject>,

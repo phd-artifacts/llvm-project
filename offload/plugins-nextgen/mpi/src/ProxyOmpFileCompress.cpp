@@ -337,8 +337,15 @@ bool ProxyOmpFile::sourcePread(int Fd, int64_t Offset, void *Buffer,
   char HeaderBuf[HeaderBytes];
   const char *Prefix = nullptr;
   uint64_t PrefixLen = 0, Us = 0;
+  // A whole-object read of an object whose stored size this proxy knows asks
+  // for that many bytes only; a stale guess is corrected below (a longer
+  // frame is read on by decodeCompressedObject, a raw file is read on here).
+  uint64_t ReadLen = Size;
   if (Offset == 0 && Size >= HeaderBytes) {
-    if (!preadFully(Fd, 0, Buffer, Size, &PrefixLen, &Us, ErrnoOut))
+    if (Object && Object->StoredBytes >= HeaderBytes &&
+        Object->StoredBytes < Size)
+      ReadLen = Object->StoredBytes;
+    if (!preadFully(Fd, 0, Buffer, ReadLen, &PrefixLen, &Us, ErrnoOut))
       return false;
     Prefix = static_cast<const char *>(Buffer);
   } else {
@@ -350,7 +357,20 @@ bool ProxyOmpFile::sourcePread(int Fd, int64_t Offset, void *Buffer,
     *ElapsedUsOut = Us;
   CompressHeader H;
   if (!parseCompressHeader(Prefix, PrefixLen, H)) {
+    if (Object)
+      Object->StoredBytes = 0;
     if (Prefix == Buffer) {
+      // Raw after all: read on past a stored-size guess that fell short.
+      if (PrefixLen == ReadLen && ReadLen < Size) {
+        uint64_t More = 0, MoreUs = 0;
+        if (!preadFully(Fd, static_cast<int64_t>(ReadLen),
+                        static_cast<char *>(Buffer) + ReadLen, Size - ReadLen,
+                        &More, &MoreUs, ErrnoOut))
+          return false;
+        PrefixLen += More;
+        if (ElapsedUsOut)
+          *ElapsedUsOut += MoreUs;
+      }
       if (BytesReadOut)
         *BytesReadOut = PrefixLen;
       return true;
@@ -363,6 +383,8 @@ bool ProxyOmpFile::sourcePread(int Fd, int64_t Offset, void *Buffer,
     return Ok;
   }
 
+  if (Object)
+    Object->StoredBytes = HeaderBytes + H.StoredSize;
   uint64_t StoredRead = std::min(PrefixLen, HeaderBytes + H.StoredSize);
   std::unique_ptr<char[]> Raw;
   const CompressHeaderView View{H.RawSize, H.StoredSize};
@@ -445,8 +467,10 @@ bool ProxyOmpFile::sourcePwrite(int Fd, int64_t Offset, const void *Buffer,
   const bool WholeObject = Offset == 0 && FileSize <= Size && Size >= MinBytes;
   if (!WholeObject) {
     OmpFileStatsCompressSkipped.fetch_add(1, std::memory_order_relaxed);
-    if (Object)
+    if (Object) {
       Object->TailHole = false;
+      Object->StoredBytes = 0;
+    }
     if (!expandCompressedObject(Fd, ErrnoOut))
       return false;
     return pwriteFully(Fd, Offset, Buffer, Size, BytesWrittenOut,
@@ -504,8 +528,10 @@ bool ProxyOmpFile::sourcePwrite(int Fd, int64_t Offset, const void *Buffer,
     // Not worth it (or no memory): a raw whole-object write replaces any
     // earlier header, since it covers offset 0 and the file's whole size.
     OmpFileStatsCompressSkipped.fetch_add(1, std::memory_order_relaxed);
-    if (Object)
+    if (Object) {
       Object->TailHole = false;
+      Object->StoredBytes = 0;
+    }
     return pwriteFully(Fd, Offset, Buffer, Size, BytesWrittenOut,
                        ElapsedUsOut, ErrnoOut);
   }
@@ -538,8 +564,10 @@ bool ProxyOmpFile::sourcePwrite(int Fd, int64_t Offset, const void *Buffer,
     OmpFileStatsCompressPunches.fetch_add(1, std::memory_order_relaxed);
   }
 #endif
-  if (Object)
+  if (Object) {
     Object->TailHole = true;
+    Object->StoredBytes = Stored;
+  }
   // Restore the logical size so EOF and size queries see Size.
   if (FileSize < Size && ::ftruncate(Fd, static_cast<off_t>(Size)) != 0) {
     ErrnoOut = errno;
