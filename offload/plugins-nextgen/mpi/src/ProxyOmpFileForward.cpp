@@ -326,7 +326,7 @@ bool ProxyOmpFile::freshnessQueryOnHeadnode(
 }
 
 bool ProxyOmpFile::freshnessWriteCommitOnHeadnode(
-    uint64_t PathKey, int WriterRank, uint64_t TileId, bool WriteThroughMode,
+    uint64_t PathKey, int WriterRank, uint64_t TileId, int CommitMode,
     uint64_t &CommittedVersionOut) {
   (void)TileId;
   CommittedVersionOut = 0;
@@ -337,14 +337,14 @@ bool ProxyOmpFile::freshnessWriteCommitOnHeadnode(
 
   if (EventSystem.LocalRank == getHeadnodeRank()) {
     return OmpFileHeadnodeManager::instance().commitTileFreshnessWrite(
-        PathKey, WriterRank, WriteThroughMode, CommittedVersionOut);
+        PathKey, WriterRank, CommitMode, CommittedVersionOut);
   }
 
   OmpFileFreshnessWriteCommitRequest Request{};
   Request.PathKey = PathKey;
   Request.TileId = TileId;
   Request.WriterRank = WriterRank;
-  Request.WriteThroughMode = WriteThroughMode ? 1u : 0u;
+  Request.WriteThroughMode = static_cast<uint32_t>(CommitMode);
   OmpFileFreshnessWriteCommitReply Reply{};
   EventTy Event = createRankEvent(
       OriginEvents::ompfileFreshnessWriteCommit,
@@ -1450,16 +1450,18 @@ int ProxyOmpFile::mppFreshnessWriteCommit(uint64_t PathKey, int WriterRank,
     return EINVAL;
   *CommittedVersion = 0;
   uint64_t Committed = 0;
-  if (WriteThroughMode != 0 && isWritebackStageEnabled() &&
+  if (WriteThroughMode == ompfile::OMPFILE_COMMIT_WRITE_THROUGH &&
+      isWritebackStageEnabled() &&
       consumeDuplicateWriteThroughFreshnessCommit(PathKey, Committed)) {
     *CommittedVersion = Committed;
     return OFFLOAD_SUCCESS;
   }
   if (!freshnessWriteCommitOnHeadnode(PathKey, WriterRank, TileId,
-                                      WriteThroughMode != 0, Committed)) {
+                                      WriteThroughMode, Committed)) {
     return errno != 0 ? errno : EIO;
   }
-  if (PathKey != 0 && Committed != 0 && WriterRank == EventSystem.LocalRank)
+  if (WriteThroughMode <= ompfile::OMPFILE_COMMIT_WRITE_THROUGH &&
+      PathKey != 0 && Committed != 0 && WriterRank == EventSystem.LocalRank)
     rememberWritebackFreshnessCommit(PathKey, Committed);
   *CommittedVersion = Committed;
   return OFFLOAD_SUCCESS;

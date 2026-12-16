@@ -14,6 +14,8 @@ add_executable(ompfile_unit_tests
     batcher_test.cpp
     keys_test.cpp
     route_test.cpp
+    tile_cache_test.cpp
+    write_behind_test.cpp
 )
 
 target_include_directories(ompfile_unit_tests PRIVATE

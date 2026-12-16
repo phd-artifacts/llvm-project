@@ -206,10 +206,10 @@ void OmpFileHeadnodeManager::resetForTesting() {
 #endif
 
 bool OmpFileHeadnodeManager::commitTileFreshnessWrite(
-    uint64_t PathKey, int WriterRank, bool WriteThroughMode,
+    uint64_t PathKey, int WriterRank, int CommitMode,
     uint64_t &CommittedVersionOut) {
   const std::lock_guard<std::mutex> Lock(Mutex);
-  return commitTileFreshnessWriteUnlocked(PathKey, WriterRank, WriteThroughMode,
+  return commitTileFreshnessWriteUnlocked(PathKey, WriterRank, CommitMode,
                                           CommittedVersionOut);
 }
 
@@ -293,7 +293,7 @@ bool OmpFileHeadnodeManager::clearTileFreshRanksForTesting(uint64_t PathKey) {
 #endif
 
 bool OmpFileHeadnodeManager::commitTileFreshnessWriteUnlocked(
-    uint64_t PathKey, int WriterRank, bool WriteThroughMode,
+    uint64_t PathKey, int WriterRank, int CommitMode,
     uint64_t &CommittedVersionOut) {
   const std::string PathKeyStr = std::to_string(PathKey);
   CommittedVersionOut = 0;
@@ -304,7 +304,37 @@ bool OmpFileHeadnodeManager::commitTileFreshnessWriteUnlocked(
     return false;
   }
 
+  if (CommitMode < ompfile::OMPFILE_COMMIT_WRITE_BACK ||
+      CommitMode > ompfile::OMPFILE_COMMIT_IN_FLIGHT_END) {
+    errno = EINVAL;
+    return false;
+  }
+
   auto &Entry = TileFreshnessTable[PathKey];
+  const bool Begin = CommitMode == ompfile::OMPFILE_COMMIT_IN_FLIGHT_BEGIN;
+  if (CommitMode == ompfile::OMPFILE_COMMIT_IN_FLIGHT_END) {
+    if (Entry.InFlight == 0 || Entry.InFlightRank != WriterRank) {
+      emitFreshnessTrace("write_commit", PathKeyStr, WriterRank, WriterRank,
+                         WriterRank, Entry.LatestVersion, Entry.LatestVersion,
+                         "", "fail", "not-in-flight", "na");
+      errno = EINVAL;
+      return false;
+    }
+    if (--Entry.InFlight == 0) {
+      Entry.InFlightRank = -1;
+      Entry.PfsVersion = Entry.LatestVersion;
+      Entry.Dirty = false;
+    }
+    CommittedVersionOut = Entry.LatestVersion;
+    emitFreshnessTrace("write_commit", PathKeyStr, WriterRank, WriterRank,
+                       WriterRank, CommittedVersionOut, Entry.LatestVersion, "",
+                       "ok", "in-flight-end", "na");
+    return true;
+  }
+  if (Begin && Entry.InFlight != 0 && Entry.InFlightRank != WriterRank) {
+    errno = EBUSY;
+    return false;
+  }
   if (Entry.LatestVersion == std::numeric_limits<uint64_t>::max()) {
     emitFreshnessTrace("write_commit", PathKeyStr, WriterRank, WriterRank,
                        WriterRank, Entry.LatestVersion, Entry.LatestVersion, "",
@@ -315,7 +345,13 @@ bool OmpFileHeadnodeManager::commitTileFreshnessWriteUnlocked(
   ++Entry.LatestVersion;
   Entry.FreshRanks.clear();
   Entry.FreshRanks.insert(WriterRank);
-  if (WriteThroughMode) {
+  if (Begin) {
+    ++Entry.InFlight;
+    Entry.InFlightRank = WriterRank;
+  }
+  // A write-through commit does not settle a key that has writes in flight.
+  if (CommitMode == ompfile::OMPFILE_COMMIT_WRITE_THROUGH &&
+      Entry.InFlight == 0) {
     Entry.PfsVersion = Entry.LatestVersion;
     Entry.Dirty = false;
   } else {
@@ -324,7 +360,11 @@ bool OmpFileHeadnodeManager::commitTileFreshnessWriteUnlocked(
   CommittedVersionOut = Entry.LatestVersion;
   emitFreshnessTrace("write_commit", PathKeyStr, WriterRank, WriterRank,
                      WriterRank, CommittedVersionOut, Entry.LatestVersion, "",
-                     "ok", WriteThroughMode ? "write-through" : "write-back",
+                     "ok",
+                     Begin ? "in-flight-begin"
+                     : CommitMode == ompfile::OMPFILE_COMMIT_WRITE_THROUGH
+                         ? "write-through"
+                         : "write-back",
                      "na");
   return true;
 }

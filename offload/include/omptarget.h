@@ -18,6 +18,8 @@
 #include "Shared/Environment.h"
 #include "Shared/SourceInfo.h"
 
+#include "ompx_device_fft.h"
+
 #include "OpenMP/InternalTypes.h"
 
 #include <cstddef>

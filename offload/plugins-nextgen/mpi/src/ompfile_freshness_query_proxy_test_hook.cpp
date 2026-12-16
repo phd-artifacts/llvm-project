@@ -35,7 +35,7 @@ extern "C" int ompfile_mpp_freshness_write_commit(uint64_t PathKey,
     return EINVAL;
   uint64_t committed = 0;
   if (!OmpFileHeadnodeManager::instance().commitTileFreshnessWrite(
-          PathKey, WriterRank, WriteThroughMode != 0, committed)) {
+          PathKey, WriterRank, WriteThroughMode, committed)) {
     return errno != 0 ? errno : EIO;
   }
   *CommittedVersion = committed;

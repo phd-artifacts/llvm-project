@@ -190,11 +190,17 @@ enum class EventTypeTy : unsigned int {
   // made OMPFILE_SCHED_REQUEST_BATCH collide with SYNC = 34; an explicit value
   // keeps the core and OMPFILE wire values where they are.
   GET_DEVICE_TYPE = 64, // Query the remote device's type (CPU/GPU).
+  // Vendor device library execution (FFT, BLAS/LAPACK; Shared/DeviceLibCalls.h)
+  // ported from the OMPC device-lib branch. Pinned in the 64+ range for the
+  // same reason as GET_DEVICE_TYPE: an implicit value after LAUNCH_KERNEL
+  // would shift SYNC and the OMPFILE wire values.
+  DEVICE_LIB_CALL = 65, // Executes a device library call at the remote process.
 };
 
 static_assert(static_cast<unsigned int>(EventTypeTy::ALLOC) == 18);
 static_assert(static_cast<unsigned int>(EventTypeTy::LAUNCH_KERNEL) == 25);
 static_assert(static_cast<unsigned int>(EventTypeTy::GET_DEVICE_TYPE) == 64);
+static_assert(static_cast<unsigned int>(EventTypeTy::DEVICE_LIB_CALL) == 65);
 static_assert(static_cast<unsigned int>(EventTypeTy::OMPFILE_SCHED_REQUEST) ==
               31);
 static_assert(
@@ -558,6 +564,10 @@ EventTy launchKernel(MPIRequestManagerTy RequestManager, void *TgtEntryPtr,
                      __tgt_async_info *AsyncInfoPtr,
                      TaskIoHeaderTy *TaskIoHeader,
                      std::vector<TaskIoEntryTy> *TaskIoEntries);
+EventTy deviceLibCall(MPIRequestManagerTy RequestManager, uint32_t LibId,
+                      uint32_t CallId, EventDataHandleTy Payload,
+                      uint64_t PayloadSize, EventDataHandleTy Result,
+                      uint64_t ResultSize);
 EventTy initAsyncInfo(MPIRequestManagerTy RequestManager,
                       __tgt_async_info **AsyncInfoPtr);
 EventTy initDeviceInfo(MPIRequestManagerTy RequestManager,
@@ -658,8 +668,10 @@ class EventSystemTy {
   /// Event queues between the local gate thread and the event handlers. This
   /// comment is the plugin's scheduling policy:
   ///
-  /// - Exec: LAUNCH_KERNEL only. Long-running execution must not block data
-  ///   transfers or file I/O.
+  /// - Exec: LAUNCH_KERNEL and DEVICE_LIB_CALL. Long-running execution must
+  ///   not block data transfers or file I/O; a device library call runs the
+  ///   vendor library synchronously on the handler thread (it waits for the
+  ///   device), so it belongs here and not on the non-blocking data pool.
   /// - Io: every type isFileIoEvent() (EventSystemOmpFile.h) accepts. File I/O
   ///   has its own queue and pool so it never occupies the kernel pool and so
   ///   it can be scheduled as a domain of its own. A handler here blocks in

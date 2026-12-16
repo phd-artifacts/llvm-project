@@ -225,6 +225,15 @@ int32_t DeviceTy::launchKernel(void *TgtEntryPtr, void **TgtVarsPtr,
                             &KernelArgs, AsyncInfo);
 }
 
+// Execute a device library call on the device
+int32_t DeviceTy::deviceLibCall(DeviceLibIdTy LibId, uint32_t CallId,
+                                void *Payload, uint64_t PayloadSize,
+                                void *Result, uint64_t ResultSize,
+                                AsyncInfoTy &AsyncInfo) {
+  return RTL->device_lib_call(RTLDeviceID, LibId, CallId, Payload, PayloadSize,
+                              Result, ResultSize, AsyncInfo);
+}
+
 // Run region on device
 bool DeviceTy::printDeviceInfo() {
   RTL->print_device_info(RTLDeviceID);

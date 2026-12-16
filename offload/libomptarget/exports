@@ -39,6 +39,17 @@ VERS1.0 {
     __kmpc_push_target_tripcount_mapper;
     ompx_dump_mapping_tables;
     __tgt_get_num_devices;
+    ompx_device_fft_plan_many;
+    ompx_device_fft_exec_c2c;
+    ompx_device_fft_destroy;
+    ompx_device_blas_spotrf;
+    ompx_device_blas_strsm;
+    ompx_device_blas_ssyrk;
+    ompx_device_blas_sgemm;
+    ompx_device_blas_spotrf_async;
+    ompx_device_blas_strsm_async;
+    ompx_device_blas_ssyrk_async;
+    ompx_device_blas_sgemm_async;
     omp_get_mapped_ptr;
     omp_get_num_devices;
     omp_get_device_num;

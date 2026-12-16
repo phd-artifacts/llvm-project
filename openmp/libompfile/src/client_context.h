@@ -7,6 +7,8 @@
 #include "ompfile_config.h"
 #include "file_interface.h"
 #include "ompfile_test_hooks.h"
+#include "ompfile_tile_cache.h"
+#include "write_behind.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -43,6 +45,68 @@ private:
   // "all writes completed" for a file that was never open.
   std::mutex open_handles_mutex;
   std::unordered_set<int> open_handles;
+
+  // The tile cache (LIBOMPFILE_TILE_CACHE_MB, ompfile_tile_cache.h). With it
+  // on, opening a file this process holds cached ranges of sends nothing: the
+  // caller gets a lazy handle, and the file is opened for real by the first
+  // call the cache cannot serve. Every write through this library commits a
+  // new version of its file, so every process of the job must run with the
+  // knob on; bytes changed by anything else (a POSIX write during the run) are
+  // not seen.
+  struct LazyHandle {
+    std::string Path;
+    uint64_t Key = 0;
+    int Owner = -1;
+    std::mutex Lock;
+    int Real = -1; // under Lock
+  };
+  static constexpr int LazyHandleBase = 1 << 29;
+  ompfile::TileCache tile_cache;
+  std::atomic<int> next_lazy_handle{LazyHandleBase};
+  std::atomic<uint64_t> lazy_opens{0}, lazy_materialized{0},
+      version_failures{0};
+  std::unordered_map<int, std::shared_ptr<LazyHandle>>
+      lazy_handles; // under open_handles_mutex
+
+  std::shared_ptr<LazyHandle> findLazy(int file_handle);
+  // The backend's handle behind file_handle, opening a lazy one. -1 with errno
+  // when that open fails.
+  int backendHandle(int file_handle);
+  int openBackendFile(const char *filename, bool drain_async = true);
+  int closeBackendFile(int file_handle, int async_rc);
+  // in_flight_out: the version's bytes are still on their way to the source.
+  bool cacheVersion(uint64_t path_key, uint64_t &version_out,
+                    bool &in_flight_out);
+
+  // Write-behind (LIBOMPFILE_WRITE_BEHIND, write_behind.h), proxies only. The
+  // protocol is OmpFileFreshnessCommitMode's: a write is announced, cached and
+  // queued before the call returns; until it has landed, a process without its
+  // copy waits in settleSource before it reads or writes the source itself.
+  // A failed write surfaces in every later flush, commit and close of this
+  // process, and its version is replaced so that no cached copy outlives it.
+  WriteBehindQueue write_behind;
+  std::once_flag write_behind_once;
+  int write_behind_rank = -1; // this proxy's rank, -1 when off or the origin
+  std::unordered_map<int, std::string>
+      handle_paths; // real handles, under open_handles_mutex, write-behind only
+  std::atomic<uint64_t> settle_waits{0}, settle_wait_us{0}, begin_busy{0};
+  int writeBehindRank();
+  // False when the write must take the synchronous path instead.
+  bool writeBehind(int file_handle, long offset, const void *data, size_t size,
+                   const omp_file_io_hint_v1 *hint);
+  int landWrite(const WriteBehindQueue::Item &item);
+  // Waits until no write of the file is in flight; false on a failed query or
+  // a timeout (errno set).
+  bool settleSource(uint64_t path_key);
+  bool settleHandle(int file_handle);
+  // Runs after a write's bytes are on the source, whatever write_rc says (a
+  // failed write may have changed some): commits the file's new version and
+  // keeps the written range. Returns write_rc, or -1 when the commit failed,
+  // because other proxies could then still serve the old bytes.
+  int commitCachedWrite(int file_handle, long offset, bool has_offset,
+                        const void *data, size_t size, int write_rc);
+  int readThroughCache(int file_handle, void *data, size_t size, long offset,
+                       const omp_file_io_hint_v1 *hint);
 
   // The wait a read or synchronous pwrite owes the async queue: the whole
   // queue (LIBOMPFILE_ASYNC_READ_WAIT=range went in Oct 2026; Phase E keys

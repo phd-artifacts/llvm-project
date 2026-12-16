@@ -17,9 +17,11 @@
 #include "ProxyOmpFile.h"
 #include "RemotePluginManager.h"
 #include "Shared/APITypes.h"
+#include "Shared/DeviceLibCalls.h"
 #include "mpi.h"
 #include "ompfile_env.h"
 #include "omptarget.h"
+#include "llvm/TargetParser/Triple.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 
@@ -67,6 +69,12 @@ struct AsyncInfoHandle {
 };
 
 /// Event Implementations on Device side.
+struct ProxyDevice;
+namespace {
+/// The proxy whose plugins the ompx_local_device_* exports use.
+ProxyDevice *LocalDeviceProxy = nullptr;
+} // namespace
+
 struct ProxyDevice {
   ProxyDevice()
       : NumExecEventHandlers("OMPTARGET_NUM_EXEC_EVENT_HANDLERS", 1),
@@ -85,9 +93,11 @@ struct ProxyDevice {
     EventSystem.initialize();
     PluginManager.init();
     OmpFile.initialize();
+    LocalDeviceProxy = this;
   }
 
   ~ProxyDevice() {
+    LocalDeviceProxy = nullptr;
     OmpFile.deinitialize();
     EventSystem.deinitialize();
     PluginManager.deinit();
@@ -643,6 +653,86 @@ struct ProxyDevice {
 
     // Event completion notification.
     RequestManager.send(nullptr, 0, MPI_BYTE);
+
+    co_return (co_await RequestManager);
+  }
+
+  EventTy deviceLibCall(MPIRequestManagerTy RequestManager) {
+    uint32_t LibId = 0, CallId = 0;
+    uint64_t PayloadSize = 0, ResultSize = 0;
+    int32_t Status = 1;
+
+    RequestManager.receive(&LibId, sizeof(uint32_t), MPI_BYTE);
+    RequestManager.receive(&CallId, sizeof(uint32_t), MPI_BYTE);
+    RequestManager.receive(&PayloadSize, sizeof(uint64_t), MPI_BYTE);
+    RequestManager.receive(&ResultSize, sizeof(uint64_t), MPI_BYTE);
+
+    if (auto Error = co_await RequestManager; Error)
+      co_return Error;
+
+    // The payload must always be received to keep the origin protocol in
+    // sync, even if the call cannot be executed later on.
+    void *PayloadBuf = nullptr;
+    EventDataHandleTy PayloadHandle;
+    // Declared at coroutine scope: the receive below completes after a
+    // co_await, so the fallback buffer must outlive this block.
+    llvm::SmallVector<char> FallbackPayload;
+    if (PayloadSize) {
+      PayloadBuf = memAllocHost(PayloadSize);
+      if (PayloadBuf) {
+        PayloadHandle = EventDataHandleTy(PayloadBuf, &memFreeHost);
+      } else {
+        // Fall back to a heap buffer so that the payload bytes are drained.
+        FallbackPayload.assign(PayloadSize, 0);
+        PayloadBuf = FallbackPayload.begin();
+        Status = 0;
+      }
+    }
+
+    if (PayloadSize)
+      RequestManager.receive(PayloadBuf, PayloadSize, MPI_BYTE);
+
+    if (auto Error = co_await RequestManager; Error)
+      co_return Error;
+
+    int32_t PluginId, DeviceId;
+    std::tie(PluginId, DeviceId) =
+        EventSystem.mapDeviceId(RequestManager.DeviceId);
+
+    // Buffer for the call result, if any.
+    void *ResultBuf = nullptr;
+    EventDataHandleTy ResultHandle;
+    llvm::SmallVector<char> FallbackResult;
+    if (ResultSize) {
+      ResultBuf = memAllocHost(ResultSize);
+      if (ResultBuf) {
+        ResultHandle = EventDataHandleTy(ResultBuf, &memFreeHost);
+      } else {
+        Status = 0;
+        FallbackResult.assign(ResultSize, 0);
+        ResultBuf = FallbackResult.begin();
+      }
+    }
+
+    if (Status) {
+      // Executes the call on the local plugin. Since no async info is
+      // provided, the local device synchronizes before returning.
+      int32_t Rc = PluginManager.Plugins[PluginId]->device_lib_call(
+          DeviceId, static_cast<DeviceLibIdTy>(LibId), CallId, PayloadBuf,
+          PayloadSize, ResultBuf, ResultSize, /*AsyncInfoPtr=*/nullptr);
+      // The origin uses the boolean convention of the other events:
+      // 1 = success, 0 = failure.
+      Status = (Rc == OFFLOAD_SUCCESS) ? 1 : 0;
+    }
+
+    // The result bytes are always sent when expected so that the origin
+    // protocol stays in sync, zero-filled if the call failed.
+    if (Status == 0 && ResultBuf)
+      std::memset(ResultBuf, 0, ResultSize);
+
+    RequestManager.send(&Status, sizeof(int32_t), MPI_BYTE);
+    if (ResultSize)
+      RequestManager.send(ResultBuf, ResultSize, MPI_BYTE);
 
     co_return (co_await RequestManager);
   }
@@ -1250,6 +1340,9 @@ struct ProxyDevice {
       case LAUNCH_KERNEL:
         NewEvent = launchKernel(std::move(RequestManager));
         break;
+      case DEVICE_LIB_CALL:
+        NewEvent = deviceLibCall(std::move(RequestManager));
+        break;
       case SYNCHRONIZE:
         NewEvent = synchronize(std::move(RequestManager));
         break;
@@ -1315,7 +1408,8 @@ struct ProxyDevice {
       // Route on the local NewEventType (the label written above is the same
       // value, but this is the unambiguous source). Queue policy is documented
       // on EventSystemTy's queue members.
-      const bool IsExec = NewEventType == LAUNCH_KERNEL;
+      const bool IsExec =
+          NewEventType == LAUNCH_KERNEL || NewEventType == DEVICE_LIB_CALL;
       const bool IsIo = isFileIoEvent(NewEventType);
 
       // Event lifetime range: starts here, ends in whichever handler thread
@@ -1347,6 +1441,9 @@ struct ProxyDevice {
            "Event State should be EXITED after receiving an Exit event");
   }
 
+  /// The plugins of this proxy, for the ompx_local_device_* exports.
+  RemotePluginManager &plugins() { return PluginManager; }
+
 private:
   llvm::SmallVector<std::unique_ptr<AsyncInfoHandle>> AsyncInfoList;
   llvm::SmallVector<std::unique_ptr<DeviceImage>> RemoteImages;
@@ -1368,6 +1465,212 @@ private:
   // Mutex for AsyncInfoTable
   std::mutex TableMutex;
 };
+
+//===----------------------------------------------------------------------===//
+// Local device API for target regions running on this proxy.
+//
+// A target region placed on a proxy's host device runs in this process. The
+// functions below let its body use the proxy's own GPUs (the non-host remote
+// plugins) through the same plugin layer the origin reaches with
+// ompx_device_blas_*: device memory, copies and the deviceLibCall BLAS path.
+// The body finds them with dlsym(RTLD_DEFAULT, ...) (the proxy links with
+// --export-dynamic), so an app needs no vendor library and no vendor build:
+// the vendor BLAS is the plugin's dlopened one. Device numbers are local:
+// 0 .. ompx_local_device_count()-1 over this proxy's GPUs, in plugin order.
+// Every call is synchronous; a failure returns non-zero (or nullptr).
+//===----------------------------------------------------------------------===//
+
+namespace {
+struct LocalDeviceTableTy {
+  std::once_flag Once;
+  llvm::SmallVector<std::pair<int32_t, int32_t>> Devices; // PluginId, DeviceId
+  std::mutex InitMutex;
+  llvm::SmallVector<bool> Initialized;
+};
+/// Never destroyed: the exports may run until the process exits, and the
+/// proxy builds with -Wglobal-constructors.
+LocalDeviceTableTy &localDeviceTable() {
+  static LocalDeviceTableTy *Table = new LocalDeviceTableTy();
+  return *Table;
+}
+
+void buildLocalDeviceTable() {
+  std::call_once(localDeviceTable().Once, [] {
+    if (!LocalDeviceProxy)
+      return;
+    auto &PM = LocalDeviceProxy->plugins();
+    for (int32_t PluginId = 0; PluginId < PM.getNumUsedPlugins(); ++PluginId) {
+      auto Arch = PM.Plugins[PluginId]->getTripleArch();
+      if (Arch != llvm::Triple::nvptx64 && Arch != llvm::Triple::amdgcn)
+        continue;
+      for (int32_t DeviceId = 0; DeviceId < PM.getNumDevices(PluginId);
+           ++DeviceId)
+        localDeviceTable().Devices.emplace_back(PluginId, DeviceId);
+    }
+    localDeviceTable().Initialized.assign(localDeviceTable().Devices.size(),
+                                        false);
+  });
+}
+
+/// Resolve local device \p Dev, initializing it on first use.
+GenericPluginTy *localDevice(int Dev, int32_t &DeviceId) {
+  buildLocalDeviceTable();
+  if (Dev < 0 || Dev >= int(localDeviceTable().Devices.size()))
+    return nullptr;
+  auto [PluginId, Id] = localDeviceTable().Devices[Dev];
+  GenericPluginTy *Plugin =
+      LocalDeviceProxy->plugins().Plugins[PluginId].get();
+  {
+    std::lock_guard<std::mutex> Lock(localDeviceTable().InitMutex);
+    if (!localDeviceTable().Initialized[Dev]) {
+      if (!Plugin->is_device_initialized(Id) &&
+          Plugin->init_device(Id) != OFFLOAD_SUCCESS)
+        return nullptr;
+      localDeviceTable().Initialized[Dev] = true;
+    }
+  }
+  DeviceId = Id;
+  return Plugin;
+}
+
+int localBlasCall(int Dev, DeviceBlasCallTy Call, void *Payload,
+                  uint64_t PayloadSize, void *Result, uint64_t ResultSize) {
+  int32_t DeviceId;
+  GenericPluginTy *Plugin = localDevice(Dev, DeviceId);
+  if (!Plugin)
+    return 1;
+  return Plugin->device_lib_call(DeviceId, DeviceLibIdTy::BLAS, uint32_t(Call),
+                                 Payload, PayloadSize, Result, ResultSize,
+                                 /*AsyncInfoPtr=*/nullptr) == OFFLOAD_SUCCESS
+             ? 0
+             : 1;
+}
+} // namespace
+
+extern "C" {
+
+int ompx_local_device_count(void) {
+  buildLocalDeviceTable();
+  return int(localDeviceTable().Devices.size());
+}
+
+void *ompx_local_device_alloc(size_t Bytes, int Dev) {
+  int32_t DeviceId;
+  GenericPluginTy *Plugin = localDevice(Dev, DeviceId);
+  if (!Plugin || !Bytes)
+    return nullptr;
+  return Plugin->data_alloc(DeviceId, int64_t(Bytes), /*HostPtr=*/nullptr,
+                            TARGET_ALLOC_DEFAULT);
+}
+
+int ompx_local_device_free(void *Ptr, int Dev) {
+  int32_t DeviceId;
+  GenericPluginTy *Plugin = localDevice(Dev, DeviceId);
+  if (!Plugin)
+    return 1;
+  if (!Ptr)
+    return 0;
+  return Plugin->data_delete(DeviceId, Ptr, TARGET_ALLOC_DEFAULT) ==
+                 OFFLOAD_SUCCESS
+             ? 0
+             : 1;
+}
+
+/// Copy \p Bytes to device memory (\p ToDevice != 0) or back to the host.
+int ompx_local_device_memcpy(void *Dst, const void *Src, size_t Bytes,
+                             int ToDevice, int Dev) {
+  int32_t DeviceId;
+  GenericPluginTy *Plugin = localDevice(Dev, DeviceId);
+  if (!Plugin)
+    return 1;
+  if (!Bytes)
+    return 0;
+  int32_t Rc =
+      ToDevice ? Plugin->data_submit(DeviceId, Dst, const_cast<void *>(Src),
+                                     int64_t(Bytes))
+               : Plugin->data_retrieve(DeviceId, Dst, const_cast<void *>(Src),
+                                       int64_t(Bytes));
+  return Rc == OFFLOAD_SUCCESS ? 0 : 1;
+}
+
+// Same signatures and semantics as ompx_device_blas_* (ompx_device_blas.h),
+// over local device numbers.
+
+int ompx_local_device_blas_spotrf(int Dev, int Uplo, int N, float *A, int Lda,
+                                  int *Info) {
+  DeviceBlasSpotrfPayloadTy P{};
+  P.A = A;
+  P.Uplo = Uplo;
+  P.N = N;
+  P.Lda = Lda;
+  int64_t Result = 0;
+  int Rc = localBlasCall(Dev, DeviceBlasCallTy::SPOTRF, &P, sizeof(P), &Result,
+                         sizeof(Result));
+  if (Info)
+    *Info = int(Result);
+  return Rc;
+}
+
+int ompx_local_device_blas_strsm(int Dev, int Side, int Uplo, int Trans,
+                                 int Diag, int M, int N, float Alpha,
+                                 const float *A, int Lda, float *B, int Ldb) {
+  DeviceBlasStrsmPayloadTy P{};
+  P.A = const_cast<float *>(A);
+  P.B = B;
+  P.Side = Side;
+  P.Uplo = Uplo;
+  P.Trans = Trans;
+  P.Diag = Diag;
+  P.M = M;
+  P.N = N;
+  P.Lda = Lda;
+  P.Ldb = Ldb;
+  P.Alpha = Alpha;
+  return localBlasCall(Dev, DeviceBlasCallTy::STRSM, &P, sizeof(P), nullptr,
+                       0);
+}
+
+int ompx_local_device_blas_ssyrk(int Dev, int Uplo, int Trans, int N, int K,
+                                 float Alpha, const float *A, int Lda,
+                                 float Beta, float *C, int Ldc) {
+  DeviceBlasSsyrkPayloadTy P{};
+  P.A = const_cast<float *>(A);
+  P.C = C;
+  P.Uplo = Uplo;
+  P.Trans = Trans;
+  P.N = N;
+  P.K = K;
+  P.Lda = Lda;
+  P.Ldc = Ldc;
+  P.Alpha = Alpha;
+  P.Beta = Beta;
+  return localBlasCall(Dev, DeviceBlasCallTy::SSYRK, &P, sizeof(P), nullptr,
+                       0);
+}
+
+int ompx_local_device_blas_sgemm(int Dev, int TransA, int TransB, int M, int N,
+                                 int K, float Alpha, const float *A, int Lda,
+                                 const float *B, int Ldb, float Beta, float *C,
+                                 int Ldc) {
+  DeviceBlasSgemmPayloadTy P{};
+  P.A = const_cast<float *>(A);
+  P.B = const_cast<float *>(B);
+  P.C = C;
+  P.TransA = TransA;
+  P.TransB = TransB;
+  P.M = M;
+  P.N = N;
+  P.K = K;
+  P.Lda = Lda;
+  P.Ldb = Ldb;
+  P.Ldc = Ldc;
+  P.Alpha = Alpha;
+  P.Beta = Beta;
+  return localBlasCall(Dev, DeviceBlasCallTy::SGEMM, &P, sizeof(P), nullptr,
+                       0);
+}
+
+} // extern "C"
 
 int main(int argc, char **argv) {
   ProxyDevice PD;

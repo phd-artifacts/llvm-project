@@ -29,6 +29,7 @@
 #include "rtl.h"
 
 #include "OpenMP/Mapping.h"
+#include "Shared/DeviceLibCalls.h"
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
@@ -112,6 +113,14 @@ struct DeviceTy {
   int32_t launchKernel(void *TgtEntryPtr, void **TgtVarsPtr,
                        ptrdiff_t *TgtOffsets, KernelArgsTy &KernelArgs,
                        AsyncInfoTy &AsyncInfo);
+
+  /// Execute a call to a vendor device library (e.g. an FFT library) on this
+  /// device. The payload format is specific to the library identified by
+  /// \p LibId (see Shared/DeviceLibCalls.h). \p Result, when \p ResultSize is
+  /// not zero, receives the call-specific output (e.g. a plan handle).
+  int32_t deviceLibCall(DeviceLibIdTy LibId, uint32_t CallId, void *Payload,
+                        uint64_t PayloadSize, void *Result, uint64_t ResultSize,
+                        AsyncInfoTy &AsyncInfo);
 
   /// Synchronize device/queue/event based on \p AsyncInfo and return
   /// OFFLOAD_SUCCESS/OFFLOAD_FAIL when succeeds/fails.

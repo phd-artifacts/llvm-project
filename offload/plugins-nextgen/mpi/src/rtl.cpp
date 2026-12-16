@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cinttypes>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -1373,6 +1374,65 @@ struct MPIPluginTy : public GenericPluginTy {
     if (RecordFn)
       RecordFn(Entries.data(), static_cast<int32_t>(Entries.size()),
                Header.Seconds, Header.DroppedOps);
+  }
+
+  int32_t device_lib_call(int32_t DeviceId, DeviceLibIdTy LibId,
+                          uint32_t CallId, void *Payload,
+                          uint64_t PayloadSize, void *Result,
+                          uint64_t ResultSize,
+                          __tgt_async_info *AsyncInfoPtr) override {
+    // Copy the payload to pinned memory shared with the event system.
+    void *PayloadBuf = nullptr;
+    EventDataHandleTy PayloadHandle;
+    if (PayloadSize) {
+      PayloadBuf = memAllocHost(PayloadSize);
+      if (!PayloadBuf) {
+        REPORT("Failed to allocate %" PRIu64
+               " bytes for the device library call payload\n",
+               PayloadSize);
+        return OFFLOAD_FAIL;
+      }
+      std::memcpy(PayloadBuf, Payload, PayloadSize);
+      PayloadHandle = EventDataHandleTy(PayloadBuf, &memFreeHost);
+    }
+
+    void *ResultBuf = nullptr;
+    EventDataHandleTy ResultHandle;
+    if (ResultSize) {
+      ResultBuf = memAllocHost(ResultSize);
+      if (!ResultBuf) {
+        REPORT("Failed to allocate %" PRIu64
+               " bytes for the device library call result\n",
+               ResultSize);
+        return OFFLOAD_FAIL;
+      }
+      ResultHandle = EventDataHandleTy(ResultBuf, &memFreeHost);
+    }
+
+    EventTy Event = EventSystem.createEvent(
+        OriginEvents::deviceLibCall, EventTypeTy::DEVICE_LIB_CALL, DeviceId,
+        uint32_t(LibId), CallId, PayloadHandle, PayloadSize, ResultHandle,
+        ResultSize);
+
+    if (Event.empty()) {
+      REPORT("Failed to create deviceLibCall event on device %d\n", DeviceId);
+      return OFFLOAD_FAIL;
+    }
+
+    // Blocks until the remote device completes the call.
+    Event.wait();
+
+    if (auto Err = Event.getError()) {
+      REPORT("Failed to execute device library call %u.%u on device %d: %s\n",
+             unsigned(LibId), CallId, DeviceId,
+             toString(std::move(Err)).data());
+      return OFFLOAD_FAIL;
+    }
+
+    if (ResultSize)
+      std::memcpy(Result, ResultBuf, ResultSize);
+
+    return OFFLOAD_SUCCESS;
   }
 
   int32_t synchronize(int32_t DeviceId,

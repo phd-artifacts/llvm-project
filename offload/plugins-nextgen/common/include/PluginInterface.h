@@ -22,6 +22,7 @@
 #include "ExclusiveAccess.h"
 #include "Shared/APITypes.h"
 #include "Shared/Debug.h"
+#include "Shared/DeviceLibCalls.h"
 #include "Shared/Environment.h"
 #include "Shared/EnvironmentVar.h"
 #include "Shared/Requirements.h"
@@ -869,6 +870,22 @@ struct GenericDeviceTy : public DeviceAllocatorTy {
   Error syncEvent(void *EventPtr);
   virtual Error syncEventImpl(void *EventPtr) = 0;
 
+  /// Execute a call to a vendor device library (e.g. an FFT library) on this
+  /// device. The payload format is specific to the library identified by
+  /// \p LibId (see Shared/DeviceLibCalls.h). \p Result, when \p ResultSize is
+  /// not zero, receives the call-specific output (e.g. a plan handle).
+  Error deviceLibCall(DeviceLibIdTy LibId, uint32_t CallId, void *Payload,
+                      uint64_t PayloadSize, void *Result, uint64_t ResultSize,
+                      __tgt_async_info *AsyncInfo);
+  virtual Error
+  deviceLibCallImpl(DeviceLibIdTy LibId, uint32_t CallId, void *Payload,
+                    uint64_t PayloadSize, void *Result, uint64_t ResultSize,
+                    AsyncInfoWrapperTy &AsyncInfoWrapper) {
+    return error::createOffloadError(
+        error::ErrorCode::UNSUPPORTED,
+        "device library calls are not supported by this plugin");
+  }
+
   /// Print information about the device.
   Error printInfo();
   virtual Error obtainInfoImpl(InfoQueueTy &Info) = 0;
@@ -1310,6 +1327,15 @@ public:
                                 void **TgtArgs, ptrdiff_t *TgtOffsets,
                                 KernelArgsTy *KernelArgs,
                                 __tgt_async_info *AsyncInfoPtr);
+
+  /// Execute a call to a vendor device library (e.g. an FFT library) on the
+  /// given device. The payload format is specific to the library identified
+  /// by \p LibId (see Shared/DeviceLibCalls.h).
+  virtual int32_t device_lib_call(int32_t DeviceId, DeviceLibIdTy LibId,
+                                  uint32_t CallId, void *Payload,
+                                  uint64_t PayloadSize, void *Result,
+                                  uint64_t ResultSize,
+                                  __tgt_async_info *AsyncInfoPtr);
 
   /// Synchronize an asyncrhonous queue with the plugin runtime.
   virtual int32_t synchronize(int32_t DeviceId, __tgt_async_info *AsyncInfoPtr);

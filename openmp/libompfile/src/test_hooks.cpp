@@ -44,7 +44,7 @@ extern "C" int ompfile_test_open_relative(const char *path, int peer,
     ~ScopedOwner() { OmpFileTestOpenOwnerRank = Previous; }
   } scope(requested);
   auto &ctx = OmpFileClientContext::getInstance();
-  const int handle = ctx.openFile(path);
+  const int handle = ctx.openBackendFile(path); // the owner is the point
   if (handle < 0) return -1;
   auto &backend = static_cast<MppBackend &>(*ctx.io_backend);
   const int actual = backend.lookupRemoteOwnerRank(handle);
@@ -74,6 +74,9 @@ extern "C" int ompfile_test_pwrite_on_rank(int file_handle, long offset,
   // Same program order as a synchronous omp_file_pwrite: every queued async
   // write lands first.
   ctx.waitForQueuedWrites();
+  file_handle = ctx.backendHandle(file_handle);
+  if (file_handle < 0 || !ctx.settleHandle(file_handle))
+    return -1;
   OmpFileClientContext::IOResourceGuard guard(ctx.io_resource_token);
 
   ompfile::OmpFileWriteRequestContext context{};
@@ -100,5 +103,7 @@ extern "C" int ompfile_test_pwrite_on_rank(int file_handle, long offset,
   }
   io_log("Test placement hook: pwrite file=%d offset=%ld size=%zu rank=%d\n",
          file_handle, offset, size, rank);
-  return backend.writeAtPlacedRank(context, rank, data, size);
+  return ctx.commitCachedWrite(
+      file_handle, offset, /*has_offset=*/true, data, size,
+      backend.writeAtPlacedRank(context, rank, data, size));
 }

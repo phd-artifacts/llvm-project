@@ -525,7 +525,7 @@ struct ProxyOmpFile {
   bool freshnessQueryOnHeadnode(const OmpFileFreshnessQueryRequest &Request,
                                 OmpFileFreshnessQueryReply &Reply);
   bool freshnessWriteCommitOnHeadnode(uint64_t PathKey, int WriterRank,
-                                      uint64_t TileId, bool WriteThroughMode,
+                                      uint64_t TileId, int CommitMode,
                                       uint64_t &CommittedVersionOut);
   bool flushDirtyTileOnHeadnode(uint64_t PathKey, int &SourceRankOut,
                                 uint64_t &FlushedVersionOut);

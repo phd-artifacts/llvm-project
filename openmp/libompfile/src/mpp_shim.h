@@ -59,6 +59,9 @@ bool pwriteEx(int handle, int64_t offset, const void *buffer, size_t size,
 bool freshnessQuery(uint64_t path_key, uint64_t local_version,
                     int requester_rank, uint32_t &decision_out,
                     int &source_rank_out, uint64_t &selected_version_out);
+// mode: an ompfile::OmpFileFreshnessCommitMode.
+bool freshnessCommit(uint64_t path_key, int writer_rank, uint64_t tile_id,
+                     int mode, uint64_t &committed_version_out);
 bool freshnessWriteCommit(uint64_t path_key, int writer_rank, uint64_t tile_id,
                           bool write_through_mode,
                           uint64_t &committed_version_out);

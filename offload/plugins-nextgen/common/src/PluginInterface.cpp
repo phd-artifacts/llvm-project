@@ -1526,6 +1526,18 @@ Error GenericDeviceTy::dataExchange(const void *SrcPtr, GenericDeviceTy &DstDev,
   return Err;
 }
 
+Error GenericDeviceTy::deviceLibCall(DeviceLibIdTy LibId, uint32_t CallId,
+                                     void *Payload, uint64_t PayloadSize,
+                                     void *Result, uint64_t ResultSize,
+                                     __tgt_async_info *AsyncInfo) {
+  AsyncInfoWrapperTy AsyncInfoWrapper(*this, AsyncInfo);
+
+  auto Err = deviceLibCallImpl(LibId, CallId, Payload, PayloadSize, Result,
+                               ResultSize, AsyncInfoWrapper);
+  AsyncInfoWrapper.finalize(Err);
+  return Err;
+}
+
 Error GenericDeviceTy::launchKernel(void *EntryPtr, void **ArgPtrs,
                                     ptrdiff_t *ArgOffsets,
                                     KernelArgsTy &KernelArgs,
@@ -2045,6 +2057,23 @@ int32_t GenericPluginTy::launch_kernel(int32_t DeviceId, void *TgtEntryPtr,
   if (Err) {
     REPORT("Failure to run target region " DPxMOD " in device %d: %s\n",
            DPxPTR(TgtEntryPtr), DeviceId, toString(std::move(Err)).data());
+    return OFFLOAD_FAIL;
+  }
+
+  return OFFLOAD_SUCCESS;
+}
+
+int32_t GenericPluginTy::device_lib_call(int32_t DeviceId, DeviceLibIdTy LibId,
+                                         uint32_t CallId, void *Payload,
+                                         uint64_t PayloadSize, void *Result,
+                                         uint64_t ResultSize,
+                                         __tgt_async_info *AsyncInfoPtr) {
+  auto Err = getDevice(DeviceId).deviceLibCall(LibId, CallId, Payload,
+                                               PayloadSize, Result, ResultSize,
+                                               AsyncInfoPtr);
+  if (Err) {
+    REPORT("Failure to execute device library call %u.%u in device %d: %s\n",
+           unsigned(LibId), CallId, DeviceId, toString(std::move(Err)).data());
     return OFFLOAD_FAIL;
   }
 

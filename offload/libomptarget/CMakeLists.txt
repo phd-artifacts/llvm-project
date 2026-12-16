@@ -19,6 +19,7 @@ add_llvm_library(omptarget
   scheduler.cpp
 
   OpenMP/API.cpp
+  OpenMP/DeviceLib.cpp
   OpenMP/Mapping.cpp
   OpenMP/InteropAPI.cpp
   OpenMP/OMPT/Callback.cpp

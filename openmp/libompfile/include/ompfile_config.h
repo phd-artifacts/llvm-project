@@ -159,7 +159,18 @@ struct ClientConfig {
   // readers only through the freshness oracle and dirty-owner reads, and a
   // two-phase read asks neither.
   BoolKnob GraphPlan;
+  // LIBOMPFILE_TILE_CACHE_MB (0 = off): the proxy's versioned cache of the
+  // ranges it read or wrote (ompfile_tile_cache.h). Honoured only with the
+  // stage off, whose tiles have a freshness protocol of their own.
+  uint64_t TileCacheMb = 0;
+  // LIBOMPFILE_WRITE_BEHIND (needs the tile cache): a proxy's omp_file_pwrite
+  // returns once the bytes are cached and announced, and a worker lands them.
+  bool WriteBehind = false;
 
+  uint64_t tileCacheBytes() const {
+    return Shared.stageOff() ? std::min<uint64_t>(TileCacheMb, 1u << 24) << 20
+                             : 0;
+  }
   bool graphPlanCoherent() const {
     return Shared.stageReadthrough() && Shared.stageWriteBack() &&
            Shared.StageFreshnessGuard && DirtyOwnerForwarding.Value &&
@@ -235,6 +246,8 @@ struct ClientConfig {
     C.AsyncQueueDepth = static_cast<size_t>(
         env::positiveLongPrefixOr("LIBOMPFILE_ASYNC_QUEUE_DEPTH", 2));
     C.GraphPlan = BoolKnob::read("LIBOMPFILE_GRAPH_PLAN", false);
+    C.TileCacheMb = env::uint64Or("LIBOMPFILE_TILE_CACHE_MB", 0);
+    C.WriteBehind = env::flag("LIBOMPFILE_WRITE_BEHIND");
     return C;
   }
 };

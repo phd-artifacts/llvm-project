@@ -81,6 +81,7 @@ const char *eventTypeName(EventTypeTy eventType) {
     case EventTypeTy::EXCHANGE_SRC: return "EXCHANGE_SRC";
     case EventTypeTy::EXCHANGE_DST: return "EXCHANGE_DST";
     case EventTypeTy::LAUNCH_KERNEL: return "LAUNCH_KERNEL";
+    case EventTypeTy::DEVICE_LIB_CALL: return "DEVICE_LIB_CALL";
     case EventTypeTy::SYNC: return "SYNC";
     case EventTypeTy::EXIT: return "EXIT";
     default: return ompfileEventTypeName(eventType);
@@ -757,6 +758,36 @@ EventTy launchKernel(MPIRequestManagerTy RequestManager, void *TgtEntryPtr,
     co_return Err;
 
   co_return llvm::Error::success();
+}
+
+EventTy deviceLibCall(MPIRequestManagerTy RequestManager, uint32_t LibId,
+                      uint32_t CallId, EventDataHandleTy Payload,
+                      uint64_t PayloadSize, EventDataHandleTy Result,
+                      uint64_t ResultSize) {
+  int32_t Status = 0;
+
+  RequestManager.send(&LibId, sizeof(uint32_t), MPI_BYTE);
+  RequestManager.send(&CallId, sizeof(uint32_t), MPI_BYTE);
+  RequestManager.send(&PayloadSize, sizeof(uint64_t), MPI_BYTE);
+  RequestManager.send(&ResultSize, sizeof(uint64_t), MPI_BYTE);
+  if (PayloadSize)
+    RequestManager.send(Payload.get(), PayloadSize, MPI_BYTE);
+
+  if (auto Error = co_await RequestManager; Error)
+    co_return Error;
+
+  RequestManager.receive(&Status, sizeof(int32_t), MPI_BYTE);
+  if (ResultSize)
+    RequestManager.receive(Result.get(), ResultSize, MPI_BYTE);
+
+  if (auto Error = co_await RequestManager; Error)
+    co_return Error;
+
+  if (!Status)
+    co_return createError("Remote device library call %u.%u failed", LibId,
+                          CallId);
+
+  co_return (co_await RequestManager);
 }
 
 EventTy getGlobal(MPIRequestManagerTy RequestManager,

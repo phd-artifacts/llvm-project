@@ -21,6 +21,20 @@ enum class OmpFileFreshnessDecision : uint32_t {
   COPY_FROM_RANK = 3,
 };
 
+// The write_through_mode argument of ompfile_mpp_freshness_write_commit. The
+// first two are the stage's. The other two bracket a write-behind write: BEGIN
+// makes the new version current before its bytes are on the source, so readers
+// without that version's copy wait (the query answers COPY_FROM_RANK), and END,
+// which adds no version, lets them read the source once no write of the key is
+// in flight. One rank at a time may have writes in flight on a key: BEGIN from
+// another fails with EBUSY, which keeps ordered writes ordered on the source.
+enum OmpFileFreshnessCommitMode : int {
+  OMPFILE_COMMIT_WRITE_BACK = 0,
+  OMPFILE_COMMIT_WRITE_THROUGH = 1,
+  OMPFILE_COMMIT_IN_FLIGHT_BEGIN = 2,
+  OMPFILE_COMMIT_IN_FLIGHT_END = 3,
+};
+
 enum OmpFileIOHintFlags : uint32_t {
   OMPFILE_IO_HINT_HAS_EPOCH = 1u << 0,
   OMPFILE_IO_HINT_HAS_STREAM = 1u << 1,

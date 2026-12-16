@@ -15,6 +15,7 @@
 #include "omptarget.h"
 #include "rtl.h"
 
+#include "OpenMP/AsyncTask.h"
 #include "OpenMP/InternalTypes.h"
 #include "OpenMP/Mapping.h"
 #include "OpenMP/OMPT/Interface.h"
@@ -354,11 +355,10 @@ convertDepObjVector(llvm::SmallVector<kmp_depend_info_t> &Vec, int DepObjCount,
   }
 }
 
-template <class T>
-static inline int
-libomp_helper_task_creation(T *Args, int (*Fn)(int32_t, kmp_task_t *),
-                            int DepObjCount, omp_depend_t *DepObjList) {
+int libompCreateHelperTask(void *Args, int (*Fn)(int32_t, kmp_task_t *),
+                           int DepObjCount, omp_depend_t *DepObjList) {
   OMPT_IF_BUILT(ReturnAddressSetterRAII RA(__builtin_return_address(0)));
+  (void)Args;
   // Create global thread ID
   int Gtid = __kmpc_global_thread_num(nullptr);
 
@@ -370,10 +370,8 @@ libomp_helper_task_creation(T *Args, int (*Fn)(int32_t, kmp_task_t *),
   // Alloc the helper task
   kmp_task_t *Task = __kmpc_omp_target_task_alloc(
       nullptr, Gtid, Flags, sizeof(kmp_task_t), 0, Fn, -1);
-  if (!Task) {
-    delete Args;
-    return OFFLOAD_FAIL;
-  }
+  if (!Task)
+    return LIBOMP_HELPER_TASK_ALLOC_FAILED;
 
   // Setup the arguments for the helper task
   Task->shareds = Args;

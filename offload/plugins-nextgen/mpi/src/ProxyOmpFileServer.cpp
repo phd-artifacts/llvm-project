@@ -910,7 +910,8 @@ EventTy ProxyOmpFile::ompfileFreshnessWriteCommit(
     Reply.Errno = EPROTO;
   } else if (!OmpFileHeadnodeManager::instance().commitTileFreshnessWrite(
                  Request.PathKey, Request.WriterRank,
-                 Request.WriteThroughMode != 0, Reply.CommittedVersion)) {
+                 static_cast<int>(Request.WriteThroughMode),
+                 Reply.CommittedVersion)) {
     Reply.Status = -1;
     Reply.Errno = errno != 0 ? errno : EIO;
   }

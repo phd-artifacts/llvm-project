@@ -112,6 +112,10 @@ int omp_file_pwrite_owned_hint(int file_handle, long offset, void *data,
 // may still be held in the proxy stage when it returns. Use close (which
 // drains every handle and flushes the stage) when another reader must observe
 // the data.
+//
+// With LIBOMPFILE_WRITE_BEHIND the close does not wait for the write: this call
+// is then the point after which every write this process issued, to any file,
+// is on the filesystem, and where a failed one is reported.
 int omp_file_flush(int file_handle);
 
 // Feature macro: defined by every runtime whose libompfile exports

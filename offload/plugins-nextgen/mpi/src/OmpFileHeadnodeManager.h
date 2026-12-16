@@ -88,6 +88,9 @@ public:
     std::unordered_set<int> FreshRanks;
     bool Dirty = false;
     uint64_t PfsVersion = 0;
+    // Write-behind writes announced and not yet on the source, all of one rank.
+    uint32_t InFlight = 0;
+    int InFlightRank = -1;
   };
 
   static OmpFileHeadnodeManager &instance();
@@ -107,7 +110,7 @@ public:
                         int LocalRank);
 
   bool commitTileFreshnessWrite(uint64_t PathKey, int WriterRank,
-                                bool WriteThroughMode,
+                                int CommitMode,
                                 uint64_t &CommittedVersionOut);
   bool flushDirtyTile(uint64_t PathKey, int &SourceRankOut,
                       uint64_t &FlushedVersionOut);
@@ -172,7 +175,7 @@ private:
                            OmpFileIOBatchPlan &Plan,
                            std::vector<OmpFileIOBatchPlanEntry> &Entries);
   bool commitTileFreshnessWriteUnlocked(uint64_t PathKey, int WriterRank,
-                                        bool WriteThroughMode,
+                                        int CommitMode,
                                         uint64_t &CommittedVersionOut);
   bool flushDirtyTileUnlocked(uint64_t PathKey, int &SourceRankOut,
                               uint64_t &FlushedVersionOut);

@@ -629,7 +629,7 @@ int ompfile_mpp_freshness_write_commit(uint64_t PathKey, int WriterRank,
   Request.PathKey = PathKey;
   Request.TileId = TileId;
   Request.WriterRank = WriterRank;
-  Request.WriteThroughMode = WriteThroughMode != 0 ? 1u : 0u;
+  Request.WriteThroughMode = static_cast<uint32_t>(WriteThroughMode);
   OmpFileFreshnessWriteCommitReply Reply{};
 
   EventSystemTy &EventSystem = ompfileEventSystem(*Plugin);

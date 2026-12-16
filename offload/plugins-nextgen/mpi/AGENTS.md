@@ -160,7 +160,8 @@ ompfile code sits in files of its own beside each (Oct 2026 layout):
 
 ## Proxy queues and threads
 
-- Three queues, one pool each: `ExecEventQueue` (`LAUNCH_KERNEL` only),
+- Three queues, one pool each: `ExecEventQueue` (`LAUNCH_KERNEL` and
+  `DEVICE_LIB_CALL`, the blocking vendor-library call, pinned at 65),
   `IoEventQueue` (every type `isFileIoEvent()` accepts — file ops, the
   `OMPFILE_SCHED_*` control events, the coherence events), `DataEventQueue`
   (everything else). The policy comment on those members in

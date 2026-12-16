@@ -584,12 +584,20 @@ bool freshnessQuery(uint64_t path_key, uint64_t local_version,
 bool freshnessWriteCommit(uint64_t path_key, int writer_rank, uint64_t tile_id,
                           bool write_through_mode,
                           uint64_t &committed_version_out) {
+  return freshnessCommit(path_key, writer_rank, tile_id,
+                         write_through_mode
+                             ? ompfile::OMPFILE_COMMIT_WRITE_THROUGH
+                             : ompfile::OMPFILE_COMMIT_WRITE_BACK,
+                         committed_version_out);
+}
+
+bool freshnessCommit(uint64_t path_key, int writer_rank, uint64_t tile_id,
+                     int mode, uint64_t &committed_version_out) {
   committed_version_out = 0;
   if (path_key == 0 || writer_rank < 0) {
     errno = EINVAL;
     return false;
   }
-  const int mode = write_through_mode ? 1 : 0;
   if (ompfile_mpp_freshness_write_commit) {
     const int rc = ompfile_mpp_freshness_write_commit(
         path_key, writer_rank, tile_id, mode, &committed_version_out);
